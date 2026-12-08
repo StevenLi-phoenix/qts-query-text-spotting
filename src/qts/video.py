@@ -1,7 +1,7 @@
 """Video inference: decode a video (streaming), run the QTS model per frame, write per-frame detections as JSONL.
 
     python -m qts.video --video clip.mp4 --ckpt runs/qts_s1/best.pt --query "some string" --query "other" \
-        --out dets.jsonl --device cpu [--start 205 --end 215] [--stride 1] [--threads 4]
+        --out dets.jsonl --device cpu [--start 205 --end 215] [--stride 1] [--threads 4] [--scales 1.0,0.5]
 
 Output: the prediction JSONL of ``qts.io`` / ``qts.eval.predictions`` (one line per (frame, query)) with extra keys
 that ``qts.track`` / ``qts.apply`` use::
@@ -200,56 +200,26 @@ class FramePredictor(Protocol):
 
 
 class StagedPredictor:
-    """Wraps ``qts.infer.Predictor`` and reports the four stages separately.
+    """Wraps ``qts.infer.Predictor`` and reports its stages separately.
 
-    ``Predictor.predict`` lumps alignment + aggregator + decoding into ``per_query``; here the same calls are made
-    with a timer between the model heads (``query_head``) and the connected-component decoding (``post``).
-    Returned timing (ms): backbone (upload + image encoder), query_enc (new query strings only), query_head, post."""
+    ``Predictor.predict`` lumps alignment + aggregator + decoding into ``per_query``; ``Predictor.infer_scales`` keeps
+    the model heads (``query_head``) and the connected-component decoding (``post``) apart. With several scales the
+    backbone / head / post times are the sums over the scales and ``merge`` is the cross-scale merge.
+    Returned timing (ms): backbone (resize + upload + image encoder), query_enc (new query strings only), query_head,
+    post, plus merge when more than one scale is used."""
 
     def __init__(self, predictor: Any) -> None:
         self.p = predictor
 
     def predict(self, image: np.ndarray, queries: Sequence[str]) -> tuple[list[list[Detection]], dict[str, float]]:
-        import torch
-
-        from qts.data.dataset import pad_to_multiple
-        from qts.data.glyphs import clip_query
-        from qts.model.decode import decode_batch
-
         p = self.p
-        sync = (lambda: torch.cuda.synchronize(p.device)) if p.device.type == "cuda" else (lambda: None)
-        with torch.inference_mode():
-            texts = [clip_query(q, p.max_len) for q in queries]
-            t0 = time.perf_counter()
-            x = torch.from_numpy(pad_to_multiple(image)).to(p.device, non_blocking=True).permute(2, 0, 1)[None]
-            if p.device.type == "cuda":
-                x = x.contiguous(memory_format=torch.channels_last)
-            with torch.autocast(p.device.type, dtype=torch.float16, enabled=p.amp):
-                feats = p.model.encode_image(x)
-            sync()
-            t_backbone = (time.perf_counter() - t0) * 1e3
-            results: list[list[Detection]] = [[] for _ in texts]
-            t_qenc = t_head = t_post = 0.0
-            valid = [i for i, t in enumerate(texts) if len(t) > 0]
-            for c0 in range(0, len(valid), p.query_chunk):
-                ids = valid[c0 : c0 + p.query_chunk]
-                ta = time.perf_counter()
-                qenc = p._query_batch([texts[i] for i in ids])
-                sync()
-                tb = time.perf_counter()
-                with torch.autocast(p.device.type, dtype=torch.float16, enabled=p.amp):
-                    out = p.model.match(feats, qenc)
-                match = out["match"][0].float().cpu().numpy()
-                geo = out["geo"][0].float().cpu().numpy()
-                tc = time.perf_counter()
-                dets = decode_batch(match, geo, p.decode_cfg)
-                td = time.perf_counter()
-                for i, d in zip(ids, dets):
-                    results[i] = d
-                t_qenc += (tb - ta) * 1e3
-                t_head += (tc - tb) * 1e3
-                t_post += (td - tc) * 1e3
-        return results, {"backbone": t_backbone, "query_enc": t_qenc, "query_head": t_head, "post": t_post}
+        raw, tm = p.infer_scales(image, queries)
+        out = {k: float(tm[k]) for k in ("backbone", "query_enc", "query_head", "post")}
+        t0 = time.perf_counter()
+        results = p.merge_raw(raw, p.scales)
+        if len(p.scales) > 1:
+            out["merge"] = (time.perf_counter() - t0) * 1e3
+        return results, out
 
 
 @dataclass
@@ -374,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--start", type=float, default=0.0, help="seconds")
     ap.add_argument("--end", type=float, default=None, help="seconds (exclusive)")
     ap.add_argument("--stride", type=int, default=1, help="run the model on every N-th frame (qts.track interpolates the rest)")
+    ap.add_argument("--scales", default="1.0", help="comma-separated input scales, e.g. 1.0,0.5 (detections of all scales are merged)")
     ap.add_argument("--no-amp", action="store_true")
     ap.add_argument("--no-ema", action="store_true")
     ap.add_argument("--bin-thr", type=float, default=None)
@@ -391,7 +362,8 @@ def main(argv: list[str] | None = None) -> int:
         dc.bin_thr = a.bin_thr
     if a.min_score is not None:
         dc.min_score = a.min_score
-    pred = Predictor.from_checkpoint(a.ckpt, device=a.device, use_ema=not a.no_ema, amp=not a.no_amp, decode=dc)
+    pred = Predictor.from_checkpoint(a.ckpt, device=a.device, use_ema=not a.no_ema, amp=not a.no_amp, decode=dc, scales=a.scales)
+    log.info("scales %s", pred.scales)
     run_video(StagedPredictor(pred), a.video, load_queries(a), a.out, a.start, a.end, a.stride)
     return 0
 

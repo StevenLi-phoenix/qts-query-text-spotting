@@ -6,6 +6,12 @@ The backbone runs once per image; each query only pays for alignment + aggregato
 encodings are cached per string (they do not depend on the frame), so on a video they cost nothing after
 the first frame. Prediction lines follow ``qts.io`` / ``qts.eval.predictions``: the first line of an image
 carries the shared per-frame time, so the ``ms`` of an image's lines add up to the cost of the frame.
+
+Multi-scale (``--scales 1.0,0.5``): the frame is also run resized by each extra scale (backbone once per scale, all
+queries batched on top of it), the detections are mapped back to original pixels and merged per query by
+``qts.model.decode.merge_scales`` (one box per instance, taken from the scale where its text height is in the network's
+sweet spot, geometry averaged towards the scale with the most precise corners, scores made comparable across scales).
+The default is a single scale (1.0) and then the result is exactly the plain single-pass output.
 """
 
 from __future__ import annotations
@@ -27,11 +33,30 @@ from qts.data.dataset import pad_to_multiple
 from qts.data.glyphs import GlyphRenderer, clip_query
 from qts.io import detection_to_dict, read_index
 from qts.model.config import ModelConfig
-from qts.model.decode import DecodeConfig, decode_batch
+from qts.model.decode import DecodeConfig, MergeConfig, decode_batch, merge_scales
 from qts.model.qts import QTSModel, build_model
 from qts.types import Detection
 
 log = logging.getLogger(__name__)
+
+
+def parse_scales(scales: str | Sequence[float]) -> tuple[float, ...]:
+    """``"1.0,0.5"`` or a sequence -> sorted-descending unique positive scales (largest first)."""
+    vals = [float(x) for x in (scales.split(",") if isinstance(scales, str) else scales) if str(x).strip() != ""]
+    if not vals or any(v <= 0 for v in vals):
+        raise ValueError(f"scales must be positive numbers, got {scales!r}")
+    return tuple(sorted(dict.fromkeys(vals), reverse=True))
+
+
+def resize_for_scale(image: np.ndarray, scale: float) -> tuple[np.ndarray, tuple[float, float]]:
+    """Resize an (H, W, 3) image by ``scale``; returns the image and the exact (sx, sy) factors (new size / old size)
+    so that ``x_orig = x_scaled / sx``. Scale 1.0 returns the input untouched."""
+    if scale == 1.0:
+        return image, (1.0, 1.0)
+    h, w = image.shape[:2]
+    nw, nh = max(int(round(w * scale)), 8), max(int(round(h * scale)), 8)
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    return cv2.resize(image, (nw, nh), interpolation=interp), (nw / w, nh / h)
 
 
 def _sync(device: torch.device) -> None:
@@ -48,6 +73,8 @@ class Predictor:
         decode: DecodeConfig | None = None,
         renderer: GlyphRenderer | None = None,
         query_chunk: int = 16,
+        scales: Sequence[float] = (1.0,),
+        merge: MergeConfig | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
@@ -57,6 +84,8 @@ class Predictor:
         self.decode_cfg = decode or DecodeConfig()
         self.renderer = renderer or GlyphRenderer()
         self.query_chunk = query_chunk
+        self.scales = parse_scales(scales)
+        self.merge_cfg = merge or MergeConfig()
         self.max_len = model.cfg.max_len
         self.query_cache_size = 4096
         self._qcache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -113,44 +142,87 @@ class Predictor:
         return {"tok": tok, "q": torch.stack(qs)[None], "qmask": qmask}
 
     # ------------------------------------------------------------------ frames
-    @torch.inference_mode()
-    def predict(self, image: np.ndarray, queries: Sequence[str]) -> tuple[list[list[Detection]], dict[str, Any]]:
-        """``image`` (H, W, 3) uint8 RGB. Returns detections per query (same order) and a timing dict (ms).
-
-        timing: ``image`` (upload + backbone, once), ``query_enc`` (only for strings not seen before),
-        ``per_query`` (alignment + aggregator + decoding, one entry per query).
-        """
-        texts = [clip_query(q, self.max_len) for q in queries]
-        t0 = time.perf_counter()
+    def _backbone(self, image: np.ndarray) -> dict[str, torch.Tensor]:
         x = torch.from_numpy(pad_to_multiple(image)).to(self.device, non_blocking=True)
         x = x.permute(2, 0, 1)[None]
         if self.device.type == "cuda":
             x = x.contiguous(memory_format=torch.channels_last)
         with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
-            feats = self.model.encode_image(x)
-        _sync(self.device)
-        t1 = time.perf_counter()
-        results: list[list[Detection]] = [[] for _ in texts]
-        per_query = [0.0] * len(texts)
-        t_qenc = 0.0
+            return self.model.encode_image(x)
+
+    @torch.inference_mode()
+    def infer_scales(
+        self, image: np.ndarray, queries: Sequence[str], scales: Sequence[float] | None = None
+    ) -> tuple[list[list[list[Detection]]], dict[str, Any]]:
+        """Raw (un-merged) detections per scale: ``out[scale_index][query_index]``, coordinates already mapped back
+        to ``image``. The backbone runs once per scale, the queries are batched on top of it.
+
+        timing (ms, summed over scales): ``backbone`` (resize + upload + image encoder), ``query_enc`` (only strings not
+        seen before), ``query_head`` (alignment + aggregator), ``post`` (connected components + geometry),
+        ``per_query`` (head + post share of every query), ``per_scale`` (backbone + head + post of each scale)."""
+        scales = self.scales if scales is None else parse_scales(scales)
+        texts = [clip_query(q, self.max_len) for q in queries]
         valid = [i for i, t in enumerate(texts) if len(t) > 0]
-        for c0 in range(0, len(valid), self.query_chunk):
-            ids = valid[c0 : c0 + self.query_chunk]
-            ta = time.perf_counter()
-            qenc = self._query_batch([texts[i] for i in ids])
+        out: list[list[list[Detection]]] = []
+        per_query = [0.0] * len(texts)
+        tm = {"backbone": 0.0, "query_enc": 0.0, "query_head": 0.0, "post": 0.0}
+        per_scale: list[float] = []
+        for s in scales:
+            ts = time.perf_counter()
+            img_s, (sx, sy) = resize_for_scale(image, s)
+            feats = self._backbone(img_s)
             _sync(self.device)
-            tb = time.perf_counter()
-            with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
-                out = self.model.match(feats, qenc)
-            match = out["match"][0].float().cpu().numpy()
-            geo = out["geo"][0].float().cpu().numpy()
-            dets = decode_batch(match, geo, self.decode_cfg)
-            tc = time.perf_counter()
-            t_qenc += (tb - ta) * 1e3
-            for i, d in zip(ids, dets):
-                results[i] = d
-                per_query[i] = (tc - tb) * 1e3 / len(ids)
-        return results, {"image": (t1 - t0) * 1e3, "query_enc": t_qenc, "per_query": per_query}
+            t1 = time.perf_counter()
+            tm["backbone"] += (t1 - ts) * 1e3
+            res: list[list[Detection]] = [[] for _ in texts]
+            for c0 in range(0, len(valid), self.query_chunk):
+                ids = valid[c0 : c0 + self.query_chunk]
+                ta = time.perf_counter()
+                qenc = self._query_batch([texts[i] for i in ids])
+                _sync(self.device)
+                tb = time.perf_counter()
+                with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
+                    o = self.model.match(feats, qenc)
+                match = o["match"][0].float().cpu().numpy()
+                geo = o["geo"][0].float().cpu().numpy()
+                tc = time.perf_counter()
+                dets = decode_batch(match, geo, self.decode_cfg)
+                td = time.perf_counter()
+                tm["query_enc"] += (tb - ta) * 1e3
+                tm["query_head"] += (tc - tb) * 1e3
+                tm["post"] += (td - tc) * 1e3
+                for i, d in zip(ids, dets):
+                    res[i] = [Detection(quad=(x.quad / np.array([sx, sy], np.float32)).astype(np.float32), score=x.score) for x in d]
+                    per_query[i] += (td - tb) * 1e3 / len(ids)
+            del feats
+            per_scale.append((time.perf_counter() - ts) * 1e3)
+            out.append(res)
+        tm["per_query"] = per_query  # type: ignore[assignment]
+        tm["per_scale"] = per_scale  # type: ignore[assignment]
+        return out, tm
+
+    def merge_raw(self, raw: list[list[list[Detection]]], scales: Sequence[float]) -> list[list[Detection]]:
+        """Merge the output of ``infer_scales`` (``raw[scale_index][query_index]``) into one list per query."""
+        if len(raw) == 1:  # single scale: nothing to merge, the detections are returned untouched
+            return raw[0]
+        return [merge_scales([(s, raw[j][i]) for j, s in enumerate(scales)], self.merge_cfg) for i in range(len(raw[0]))]
+
+    def predict(
+        self, image: np.ndarray, queries: Sequence[str], scales: Sequence[float] | None = None
+    ) -> tuple[list[list[Detection]], dict[str, Any]]:
+        """``image`` (H, W, 3) uint8 RGB. Returns detections per query (same order, coordinates in ``image``) and a
+        timing dict (ms). With several scales the per-scale detections are merged (``qts.model.decode.merge_scales``).
+
+        timing: ``image`` (resize + upload + backbone, once per scale), ``query_enc`` (only for strings not seen
+        before), ``per_query`` (alignment + aggregator + decoding, one entry per query, summed over scales)."""
+        scales = self.scales if scales is None else parse_scales(scales)
+        raw, tm = self.infer_scales(image, queries, scales)
+        t0 = time.perf_counter()
+        results = self.merge_raw(raw, scales)
+        t_merge = (time.perf_counter() - t0) * 1e3
+        pq = [v + t_merge / max(len(queries), 1) for v in tm["per_query"]]
+        log.debug("predict scales=%s: %s, merge %.2f ms", scales, ", ".join(f"{k}={v:.1f}" for k, v in tm.items() if isinstance(v, float)), t_merge)
+        return results, {"image": tm["backbone"], "query_enc": tm["query_enc"], "per_query": pq, "per_scale": tm["per_scale"], "merge": t_merge}
 
 
 def run_evalset(predictor: Predictor, root: str | Path, out_path: str | Path, limit: int | None = None) -> dict[str, float]:
@@ -198,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", required=True, help="eval-set directory (index.jsonl + frames/)")
     ap.add_argument("--out", required=True, help="prediction JSONL to write")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--scales", default="1.0", help="comma-separated input scales, e.g. 1.0,0.5 (detections of all scales are merged)")
     ap.add_argument("--no-amp", action="store_true")
     ap.add_argument("--no-ema", action="store_true", help="use the raw weights instead of the EMA")
     ap.add_argument("--bin-thr", type=float, default=DecodeConfig.bin_thr)
@@ -208,9 +281,9 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     decode = DecodeConfig(bin_thr=a.bin_thr, min_score=a.min_score)
     torch.backends.cudnn.benchmark = True
-    pred = Predictor.from_checkpoint(a.ckpt, device=a.device, use_ema=not a.no_ema, amp=not a.no_amp, decode=decode)
+    pred = Predictor.from_checkpoint(a.ckpt, device=a.device, use_ema=not a.no_ema, amp=not a.no_amp, decode=decode, scales=a.scales)
     summary = run_evalset(pred, a.root, a.out, a.limit)
-    Path(str(a.out) + ".timing.json").write_text(json.dumps({"summary": summary, "decode": asdict(decode)}, indent=1) + "\n")
+    Path(str(a.out) + ".timing.json").write_text(json.dumps({"summary": summary, "decode": asdict(decode), "scales": list(pred.scales), "merge": asdict(pred.merge_cfg)}, indent=1) + "\n")
     if a.quick_eval:
         from qts.model.quickeval import quick_eval
 

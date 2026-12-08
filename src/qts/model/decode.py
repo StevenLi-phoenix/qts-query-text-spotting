@@ -15,6 +15,7 @@ start of the string, which it reads off the alignment index ramp.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import cv2
@@ -111,3 +112,123 @@ def decode_batch(
     """match_logit (K, h, w), geo (K, 12, h, w) for the K queries of one image."""
     prob = 1.0 / (1.0 + np.exp(-match_logit.astype(np.float32)))
     return [decode_query(prob[k], geo[k], cfg) for k in range(prob.shape[0])]
+
+
+
+# ------------------------------------------------------------------------------------------------ multi-scale merge
+@dataclass
+class MergeConfig:
+    """Cross-scale merge of the detections of one query (see ``merge_scales``)."""
+
+    cluster_iou: float = 0.3  # detections of different scales whose quads overlap at least this (IoU) are one instance ...
+    cluster_iom: float = 0.6  # ... or when this share of the smaller quad lies inside the other (fragments of one instance)
+    sweet_lo: float = 10.0  # text height (px, measured in the scaled image) where detection is most reliable ...
+    sweet_hi: float = 64.0  # ... up to here; outside the zone the priority decays by ``octave_decay`` per octave
+    octave_decay: float = 0.5
+    geo_target_h: float = 80.0  # geometry source: the member whose text height (in its own scale) is closest to this (log)
+    geo_max_dist: float = 0.6  # a geometry candidate's corners (in reading order) must be this close to the anchor's (x height)
+    geo_mode: str = "wmean"  # "nearest" = one member's quad | "wmean" = weighted mean of the agreeing members' corners
+    geo_sigma: float = 0.5  # wmean: weight of a member = exp(-0.5 * (log2(h / geo_target_h) / sigma) ** 2)
+    geo_min_score: float = 0.3  # ... and have at least this score
+    agree_bonus: float = 0.05  # added to the score per extra scale that confirms the instance (cross-scale agreement)
+    score_mode: str = "wmax"  # merged score: "wmax" = max over members of score * weight | "max" = raw max | "anchor"
+
+
+def _quad_area(q: np.ndarray) -> float:
+    return float(cv2.contourArea(np.asarray(q, np.float32)))
+
+
+def quad_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """IoU of two convex quads (any orientation)."""
+    a32, b32 = np.asarray(a, np.float32), np.asarray(b, np.float32)
+    inter, _ = cv2.intersectConvexConvex(a32, b32)
+    union = _quad_area(a32) + _quad_area(b32) - float(inter)
+    return float(inter) / union if union > 1e-9 else 0.0
+
+
+def quad_overlap(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """(IoU, intersection / smaller area) of two convex quads."""
+    a32, b32 = np.asarray(a, np.float32), np.asarray(b, np.float32)
+    inter = float(cv2.intersectConvexConvex(a32, b32)[0])
+    aa, ab = _quad_area(a32), _quad_area(b32)
+    union = aa + ab - inter
+    return (inter / union if union > 1e-9 else 0.0), (inter / min(aa, ab) if min(aa, ab) > 1e-9 else 0.0)
+
+
+def _corner_dist(ref: np.ndarray, q: np.ndarray) -> float:
+    """Mean distance of corresponding corners / height of ``ref`` (large when the reading order is flipped)."""
+    ref, q = np.asarray(ref, np.float64), np.asarray(q, np.float64)
+    return float(np.linalg.norm(ref - q, axis=1).mean()) / max(_quad_height(ref), 1e-3)
+
+
+def _quad_height(q: np.ndarray) -> float:
+    q = np.asarray(q, np.float64)
+    return 0.5 * (float(np.linalg.norm(q[3] - q[0])) + float(np.linalg.norm(q[2] - q[1])))
+
+
+def sweet_weight(h: float, cfg: MergeConfig) -> float:
+    """Priority weight of a detection whose text is ``h`` px tall in the image it was found in (1 inside the sweet zone)."""
+    h = max(h, 1e-3)
+    if h < cfg.sweet_lo:
+        octaves = float(np.log2(cfg.sweet_lo / h))
+    elif h > cfg.sweet_hi:
+        octaves = float(np.log2(h / cfg.sweet_hi))
+    else:
+        return 1.0
+    return float(cfg.octave_decay**octaves)
+
+
+def merge_scales(per_scale: Sequence[tuple[float, Sequence[Detection]]], cfg: MergeConfig | None = None) -> list[Detection]:
+    """Merge the detections of one query found at several input scales (quads already in original coordinates).
+
+    1. every detection gets a priority ``score * sweet_weight(height * scale)``: the scale at which the instance is
+       inside the sweet zone of the network wins the detection;
+    2. detections are clustered greedily in priority order: one that overlaps the anchor (first member) of an existing
+       cluster (IoU >= ``cluster_iou``, or >= ``cluster_iom`` of the smaller quad inside the other: the fragments a
+       big word breaks into at a too-fine scale) joins it, otherwise it starts a new cluster -> one box per instance;
+    3. the merged geometry is the mean of the corners of the members that agree with the anchor (corners within
+       ``geo_max_dist`` heights, same reading order), weighted by how close their text height in their own scale is to
+       ``geo_target_h`` (the regressed corners are most precise on large text, long before detection gets worse);
+    4. the merged score is the maximum over the members of ``score * weight``: a detection from a scale at which the
+       text is far outside the sweet zone only survives when its raw score is high, which keeps the scores of
+       different scales comparable (and removes the false alarms of the fine scale on big text).
+    Returns the merged detections, best score first."""
+    cfg = cfg or MergeConfig()
+    pool: list[tuple[float, float, float, Detection]] = []  # (priority, scale, h_in_scale, det)
+    for s, dets in per_scale:
+        for d in dets:
+            h = _quad_height(d.quad) * s
+            pool.append((d.score * sweet_weight(h, cfg), s, h, d))
+    pool.sort(key=lambda t: -t[0])
+    clusters: list[list[tuple[float, float, float, Detection]]] = []
+    for item in pool:
+        for cl in clusters:
+            iou, iom = quad_overlap(cl[0][3].quad, item[3].quad)
+            if iou >= cfg.cluster_iou or iom >= cfg.cluster_iom:
+                cl.append(item)
+                break
+        else:
+            clusters.append([item])
+    out: list[Detection] = []
+    for cl in clusters:
+        anchor = cl[0]
+        cands = [it for it in cl[1:] if it[3].score >= cfg.geo_min_score and _corner_dist(anchor[3].quad, it[3].quad) <= cfg.geo_max_dist]
+        cands.append(anchor)
+        geo = min(cands, key=lambda it: abs(np.log(max(it[2], 1e-3) / cfg.geo_target_h)))
+        quad = geo[3].quad
+        w = np.zeros(0)
+        if cfg.geo_mode == "wmean" and len(cands) > 1:
+            w = np.array([np.exp(-0.5 * (np.log2(max(it[2], 1e-3) / cfg.geo_target_h) / cfg.geo_sigma) ** 2) for it in cands])
+        if w.size and w.sum() > 1e-12:
+            quad = (np.stack([np.asarray(it[3].quad, np.float64) for it in cands]) * w[:, None, None]).sum(0) / w.sum()
+        if cfg.score_mode == "wmax":
+            score = max(it[0] for it in cl)
+        elif cfg.score_mode == "max":
+            score = max(it[3].score for it in cl)
+        else:
+            score = anchor[3].score
+        n_scales = len({it[1] for it in cl})
+        score = min(1.0, score + cfg.agree_bonus * (n_scales - 1))
+        out.append(Detection(quad=np.asarray(quad, np.float32).copy(), score=float(score)))
+    out.sort(key=lambda d: -d.score)
+    return out
