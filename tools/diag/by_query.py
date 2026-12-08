@@ -31,11 +31,26 @@ def _inter(a: np.ndarray, b: np.ndarray) -> float:
         return 0.0
 
 
+def _grow(q: np.ndarray, px: float, frac_h: float) -> np.ndarray:
+    """Move every side of the quad outwards by ``px + frac_h * height`` (along / across the reading direction)."""
+    if px <= 0 and frac_h <= 0:
+        return q
+    ux = (q[1] - q[0] + q[2] - q[3]) / 2
+    uy = (q[3] - q[0] + q[2] - q[1]) / 2
+    h = float(np.linalg.norm(uy))
+    ux = ux / max(float(np.linalg.norm(ux)), 1e-6)
+    uy = uy / max(h, 1e-6)
+    m = px + frac_h * h
+    return (q + m * np.stack([-ux - uy, ux - uy, ux + uy, -ux + uy])).astype(np.float32)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--eval", required=True)
     ap.add_argument("--pred", required=True)
     ap.add_argument("--thr", type=float, default=0.2)
+    ap.add_argument("--margin-px", type=float, default=0.0, help="grow every detection outwards by this many pixels first")
+    ap.add_argument("--margin-h", type=float, default=0.0, help="... plus this fraction of the detection's own height")
     ap.add_argument("--max-queries", type=int, default=40, help="print at most this many queries (most GT first)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -54,7 +69,7 @@ def main() -> int:
                 for d in pred.get((it.image, q.text), []):
                     if d["score"] < args.thr:
                         continue
-                    dq = np.asarray(d["quad"], np.float32)
+                    dq = _grow(np.asarray(d["quad"], np.float32), args.margin_px, args.margin_h)
                     i = _inter(g, dq)
                     if best is None or i > best[0]:
                         best = (i, dq)
