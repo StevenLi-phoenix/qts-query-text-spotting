@@ -1411,6 +1411,11 @@ def build_scene(ctx: Ctx) -> list[Element]:
     kinds: list[str] = []
     if cfg.only_kinds:
         for k in cfg.only_kinds:
+            if k == "caption" or k.startswith("caption:"):  # "caption" = every category by its probability
+                from qts.synth.captions import build_captions, caption
+
+                els += caption(ctx, k.split(":", 1)[1]) if ":" in k else build_captions(ctx)
+                continue
             b = UI_BUILDERS.get(k) or ANIM_BUILDERS[k]
             els += b(ctx)
         return els
@@ -1438,6 +1443,9 @@ def build_scene(ctx: Ctx) -> list[Element]:
         used[k] = used.get(k, 0) + 1
         b = UI_BUILDERS.get(k) or ANIM_BUILDERS[k]
         els += b(ctx)
+    from qts.synth.captions import build_captions  # video-author captions (big / long / rotated lines)
+
+    els += build_captions(ctx)
     if ctx.chance(cfg.p_occluders):
         els += occluders(ctx)
     if ctx.chance(0.5):

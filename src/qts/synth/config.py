@@ -70,6 +70,16 @@ class SynthConfig:
     p_near_duplicate: float = 0.65  # per clip: add same-style lines differing by one edit
     p_name_reuse: float = 0.7  # per clip: reuse player names across several layouts
     p_occluders: float = 0.35
+    # Video-author captions (layouts.caption): big titles, very long subtitle lines and rotated
+    # lines added on top of the game UI. Each value is the share of clips (~frames) that get one
+    # such element of that category (categories are drawn independently).
+    #   xl   upright line, ink height 90-160 px          l    upright line, height 64-90 px
+    #   long upright/tilted line of 33-64 characters      wide <=32 characters but >640 px wide
+    #   rot90 whole line rotated clockwise / counter-clockwise by ~90 deg, height 20-120 px
+    #   rot  other rotation angles > 15 deg (tilted, upside down), height 20-120 px
+    caption_probs: dict[str, float] = field(
+        default_factory=lambda: {"xl": 0.06, "l": 0.055, "long": 0.12, "wide": 0.03, "rot90": 0.05, "rot": 0.08}
+    )
     p_low_contrast: float = 0.08
 
     # ---- degradation / video coding --------------------------------------------------------

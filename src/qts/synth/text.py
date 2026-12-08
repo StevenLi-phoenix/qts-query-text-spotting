@@ -311,6 +311,40 @@ class TextSource:
             s = _FALLBACK_SENT[int(rng.integers(len(_FALLBACK_SENT)))][:max_len]
         return s
 
+    def long_sentence(self, rng: np.random.Generator, lang: str = "en", min_len: int = 33, max_len: int = 64) -> str:
+        """A line of ``min_len``..``max_len`` characters (video-subtitle length) with spaces and punctuation.
+
+        Taken from the sentence corpus when a sentence of that length exists; otherwise two shorter
+        sentences are joined (and cut at a word boundary). Chinese lines occasionally carry an
+        embedded Latin word / number between spaces (mixed-language subtitles).
+        """
+        cat = {"zh": "zh_sent", "en": "en_sent", "ru": "ru_sent", "ja": "ja_sent"}.get(lang, "zh_sent")
+        s: str | None = None
+        for _ in range(4):
+            s = self._corpus(rng, cat, max_len, min_len)
+            if s:
+                break
+        if not s:
+            parts: list[str] = []
+            for _ in range(4):
+                p = self.sentence(rng, lang, max(8, max_len // 2))
+                if p:
+                    parts.append(p)
+                if len(" ".join(parts)) >= min_len + 4:
+                    break
+            sep = "，" if lang in ("zh", "ja") and rng.random() < 0.7 else (" " if lang not in ("zh", "ja") else "")
+            s = sep.join(x.rstrip("。.,，") if i < len(parts) - 1 else x for i, x in enumerate(parts))
+            if len(s) > max_len:
+                s = _window_words(s, max_len, rng) if " " in s and not _HAN.search(s) else s[:max_len]
+            s = s.strip()
+        if lang == "zh" and rng.random() < 0.12 and len(s) + 10 <= max_len:
+            ins = self.word(rng, "en").capitalize() if rng.random() < 0.6 else self.number(rng)
+            k = int(rng.integers(3, max(4, len(s) - 2)))
+            s = f"{s[:k]} {ins} {s[k:]}"
+        while len(s) < min_len and len(s) + 8 <= max_len:  # corpus miss: pad with a second clause
+            s = s + (" " if lang not in ("zh", "ja") else "，") + self.sentence(rng, lang, 12)
+        return s[:max_len].strip()
+
     def ui_string(self, rng: np.random.Generator, max_len: int = 20, lang: str | None = None) -> str:
         """Game UI wording (open-source game localisation files), mostly Chinese."""
         if lang is None:
