@@ -5,6 +5,8 @@ Per frame and per query text of the clip one ``QueryTarget``:
     ``track_id``, ``coverage`` = visible fraction of the query's inked characters);
   * state ``ign``  -> the same spans in ``ignore_spans`` (tiny / faded / mostly out of frame);
   * otherwise      -> negative (``neg_kind="other_image"``: a string that is a subtitle elsewhere in the clip).
+The quads written here are the white glyph fill only (``index.fill_only.jsonl``); ``tools.label_sub.outline`` grows them to
+fill + black outline (the project's box convention) and writes ``index.jsonl``.
 ``frame`` is the decoded-frame number of the source video, ``t`` its PTS, coordinates are 1280x720 px.
 """
 
@@ -237,8 +239,9 @@ def build(clips: list[str]) -> list[EvalItem]:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     items = build(CLIP_ORDER)
-    write_index(OUT, items)
-    log.info("%d items", len(items))
+    path = write_index(OUT, items)
+    path.replace(OUT / "index.fill_only.jsonl")  # fill-only quads; `python -m tools.label_sub.outline` writes the final index.jsonl
+    log.info("%d items -> index.fill_only.jsonl", len(items))
 
 
 if __name__ == "__main__":
