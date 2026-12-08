@@ -44,6 +44,8 @@ def instance_to_dict(inst: TextInstance) -> dict[str, Any]:
         "truncated": inst.truncated,
         "full_text": inst.full_text,
         "style": inst.style,
+        "block_id": inst.block_id,
+        "line_index": inst.line_index,
     }
 
 
@@ -61,6 +63,8 @@ def instance_from_dict(d: dict[str, Any]) -> TextInstance:
         truncated=bool(d.get("truncated", False)),
         full_text=d.get("full_text"),
         style=d.get("style", {}),
+        block_id=int(d.get("block_id", -1)),
+        line_index=int(d.get("line_index", 0)),
     )
 
 

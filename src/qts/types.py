@@ -50,6 +50,11 @@ class TextInstance:
     truncated: bool = False
     full_text: str | None = None
     style: dict[str, Any] = field(default_factory=dict)  # font, px height, colors, alpha ... (debug/analysis)
+    # Lines that belong to one wrapped paragraph (a subtitle or chat message broken over several
+    # visual lines) share a ``block_id`` >= 0 and are numbered by ``line_index`` in reading order.
+    # A query may match across the line breaks of one block (see docs/DESIGN.md section 1).
+    block_id: int = -1
+    line_index: int = 0
 
 
 @dataclass
@@ -72,9 +77,10 @@ class ClipSample:
 class Span:
     """One occurrence of a query string inside a frame."""
 
-    quad: Quad  # rotated rectangle covering exactly the matched characters
-    # Aligned with the query string: char_quads[i] is where query[i] is drawn, None for spaces
-    # and for characters that are not visible (occluded / truncated away).
+    quad: Quad  # quadrilateral covering exactly the matched characters (may be perspective-distorted)
+    # Aligned with the query string: char_quads[i] is where query[i] is drawn, None for spaces,
+    # for characters that are not visible (occluded / truncated away) and, when the occurrence is
+    # wrapped over several lines, for the characters that sit on another line (one Span per line).
     char_quads: list[Quad | None]
     track_id: int = -1
     instance_index: int = -1  # index into FrameLabel.instances, -1 for hand labels
