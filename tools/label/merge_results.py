@@ -93,9 +93,14 @@ def to_span(it: Instance, track_id: int) -> Span:
 
 def classify(it: Instance) -> str:
     """sure | ignore | drop"""
+    if it.wrapped:
+        # A wrapped piece is one line of a cross-line match (docs/DESIGN.md section 1): each line's
+        # piece is a positive Span of its own; its coverage (~0.5) is the share of the query on that
+        # line, not an occlusion.
+        return "ignore" if it.certainty == "unsure" else "sure"
     if it.coverage < IGNORE_MIN_COVERAGE:
         return "drop"
-    if it.certainty == "unsure" or it.wrapped or it.coverage < SURE_MIN_COVERAGE:
+    if it.certainty == "unsure" or it.coverage < SURE_MIN_COVERAGE:
         return "ignore"
     return "sure"
 
