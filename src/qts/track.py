@@ -51,6 +51,7 @@ from qts.types import Detection
 
 log = logging.getLogger(__name__)
 
+REF_H = 720.0  # frame height the absolute-pixel constants (PostConfig.margin_px) are tuned for
 KIND_DET, KIND_INTERP, KIND_EXTEND, KIND_HOLE = 0, 1, 2, -1
 BIG = 1e6
 
@@ -425,7 +426,7 @@ class PostConfig:
 
     margin_h: float = 0.10  # safety margin above/below, fraction of text height
     margin_w: float = 0.10  # at both ends along reading direction, fraction of text height
-    margin_px: float = 1.0  # absolute extra margin in px
+    margin_px: float = 1.0  # absolute extra margin in px, for a 720-row frame: scaled by frame height / REF_H when the size is known
     margin_motion: float = 0.5  # extra margin = this * per-frame displacement (motion blur, timing error), per side ...
     margin_motion_cap: float = 0.3  # ... but at most this fraction of the text height
 
@@ -698,6 +699,7 @@ class FrameRec:
     t: float
     cut: float = 0.0
     order: int = 0
+    size: tuple[int, int] | None = None  # (width, height) of the frame the quads are in (``size`` key of qts.video), if known
     t_src: str = "pts"  # where ``t`` came from: pts | index.t (seconds) | frame | index.frame | filename (frame numbers)
     dets: dict[str, list[Detection]] = field(default_factory=dict)  # query -> detections
 
@@ -748,7 +750,8 @@ def read_sequences(pred_path: Path, index_root: Path | None = None) -> list[Sequ
                 else:
                     m = _DIGITS.search(Path(img).stem)
                     t, how = (float(m.group(1)) if m else float(len(by_img))), "filename"
-                by_img[img] = FrameRec(image=img, t=t, cut=float(d.get("cut", 0.0)), order=len(by_img), t_src=how)
+                sz = d.get("size")
+                by_img[img] = FrameRec(image=img, t=t, cut=float(d.get("cut", 0.0)), order=len(by_img), t_src=how, size=(int(sz[0]), int(sz[1])) if sz else None)
                 clip_of[img] = it.clip if it is not None and it.clip else d.get("clip", "")
                 src[how] = how
             by_img[img].dets[d["query"]] = [detection_from_dict(x) for x in d.get("dets", [])]
@@ -772,6 +775,12 @@ def track_sequence(
     seq: Sequence_, tcfg: TrackerConfig, pcfg: PostConfig | None, clock: Clock | None = None
 ) -> tuple[list[Trace], dict[str, list[Track]], Clock]:
     clock = clock or sequence_clock(seq, tcfg.cut_thr)
+    if pcfg is not None and pcfg.margin_px:  # absolute px margin is tuned for 720-row frames: keep it the same fraction of the frame
+        hs = [r.size[1] for r in seq.frames if r.size]
+        if hs:
+            k = float(np.median(hs)) / REF_H
+            pcfg = dataclasses.replace(pcfg, margin_px=pcfg.margin_px * k)
+            log.info("sequence %s: frame height %d -> margin_px %.2f px (x%.3f)", seq.name, int(np.median(hs)), pcfg.margin_px, k)
     frames = []
     for i, r in enumerate(seq.frames):
         per_q = {q: [TrackDet(np.asarray(d.quad, np.float32), d.score) for d in ds] for q, ds in r.dets.items()}

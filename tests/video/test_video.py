@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from qts.types import Detection
-from qts.video import CutDetector, iter_frames, list_frame_times, probe, run_video
+from qts.video import CutDetector, InputSize, iter_frames, list_frame_times, parse_input_size, plan_resize, probe, run_video, scale_back
 
 pytestmark = pytest.mark.unit
 
@@ -137,3 +137,166 @@ def test_streaming_keeps_a_bounded_number_of_frames(tmp_path: Path) -> None:
     pf.close()
     info = probe(v)
     assert (info.width, info.height) == (160, 96)
+
+
+# ------------------------------------------------------------------------------------------------ input size / resize
+def make_rect_video(path: Path, w: int, h: int, rect: tuple[int, int, int, int], n: int = 3) -> None:
+    """Dark video with one static white rectangle ``rect = (x0, y0, x1, y1)`` (source pixels, edges on multiples of 6)."""
+    c = av.open(str(path), "w")
+    s = c.add_stream("libx264", rate=25)
+    s.width, s.height, s.pix_fmt = w, h, "yuv420p"
+    s.options = {"crf": "10", "preset": "ultrafast", "bf": "0"}
+    img = np.full((h, w, 3), 16, np.uint8)
+    x0, y0, x1, y1 = rect
+    img[y0:y1, x0:x1] = 235
+    for i in range(n):
+        for p in s.encode(av.VideoFrame.from_ndarray(img, format="rgb24")):
+            c.mux(p)
+    for p in s.encode(None):
+        c.mux(p)
+    c.close()
+
+
+class ShapeStub:
+    """Records the image shape it sees; returns a quad at fixed NETWORK-input coordinates (a fraction of the image)."""
+
+    def __init__(self) -> None:
+        self.shapes: list[tuple[int, ...]] = []
+
+    def predict(self, image: np.ndarray, queries):  # type: ignore[no-untyped-def]
+        self.shapes.append(image.shape)
+        h, w = image.shape[:2]
+        q = np.array([[0.1 * w, 0.2 * h], [0.5 * w, 0.2 * h], [0.5 * w, 0.3 * h], [0.1 * w, 0.3 * h]], np.float32)
+        return [[Detection(q, 0.9)] for _ in queries], {"backbone": 1.0, "query_enc": 0.0, "query_head": 0.0, "post": 0.0}
+
+
+class BrightBoxStub:
+    """Content-based stub: the bounding box of the bright pixels of the image it is given, in that image's coordinates."""
+
+    def __init__(self) -> None:
+        self.shapes: list[tuple[int, ...]] = []
+
+    def predict(self, image: np.ndarray, queries):  # type: ignore[no-untyped-def]
+        self.shapes.append(image.shape)
+        ys, xs = np.nonzero(image[..., 0] > 125)
+        x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+        q = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32)
+        return [[Detection(q, 0.9)] for _ in queries], {"backbone": 1.0, "query_enc": 0.0, "query_head": 0.0, "post": 0.0}
+
+
+def _quads(out: Path) -> list[np.ndarray]:
+    return [np.array(json.loads(x)["dets"][0]["quad"]) for x in out.read_text().splitlines()]
+
+
+def test_plan_resize_rules() -> None:
+    assert plan_resize(1920, 1080) == (1280, 720)  # default = auto
+    assert plan_resize(1920, 1080, "auto") == (1280, 720)
+    assert plan_resize(1920, 1080, "native") == (1920, 1080)
+    assert plan_resize(1920, 1080, "960x544") == (960, 540)  # aspect kept inside the box, never stretched
+    assert plan_resize(1280, 720) == (1280, 720)
+    assert plan_resize(640, 270) == (640, 270)  # smaller than the box: never enlarged
+    assert plan_resize(640, 270, "1280x720") == (640, 270)
+    assert plan_resize(2560, 1080) == (1280, 540)  # ultrawide: width-limited
+    assert plan_resize(1080, 1920) == (720, 1280)  # portrait uses the transposed box 720x1280
+    assert plan_resize(3840, 2160) == (1280, 720)
+    assert parse_input_size("1280X720") == InputSize("box", (1280, 720)) and str(parse_input_size("native")) == "native"
+    with pytest.raises(ValueError):
+        parse_input_size("720p")
+
+
+def test_scale_back_is_exact() -> None:
+    q = np.array([[100.0, 50.0], [500.0, 50.0], [500.0, 150.0], [100.0, 150.0]], np.float32)
+    out = scale_back([[Detection(q, 0.5, 7)]], 2 / 3, 2 / 3)[0][0]
+    np.testing.assert_allclose(out.quad, q * 1.5, atol=1e-4)
+    assert out.score == 0.5 and out.track_id == 7
+    same = [[Detection(q, 0.5)]]
+    assert scale_back(same, 1.0, 1.0) is same
+
+
+def test_1080p_default_runs_at_720p_and_quads_come_back_in_source_pixels(tmp_path: Path) -> None:
+    v = tmp_path / "hd.mp4"
+    make_rect_video(v, 1920, 1080, (300, 150, 900, 300))
+    out = tmp_path / "d.jsonl"
+    stub = ShapeStub()
+    summ = run_video(stub, v, ["q"], out, log_every=1000)  # default input size
+    assert set(stub.shapes) == {(720, 1280, 3)}
+    # the stub's quad is at 0.1/0.2/0.5/0.3 of the NETWORK image -> the same fractions of the SOURCE after the exact back-mapping
+    for q in _quads(out):
+        np.testing.assert_allclose(q, [[192, 216], [960, 216], [960, 324], [192, 324]], atol=0.5)
+    rows = [json.loads(x) for x in out.read_text().splitlines()]
+    assert rows[0]["size"] == [1920, 1080]
+    assert summ["net_input_size"] == [1280, 720] and summ["source_size"] == [1920, 1080] and summ["input_size"] == "auto"
+    assert summ["ms_mean"]["resize"] > 0 and summ["ms_mean"]["decode"] > 0  # resize is timed separately from decode
+    t = json.loads(Path(str(out) + ".timing.json").read_text())
+    assert t["scale_xy"] == [pytest.approx(2 / 3, abs=1e-5)] * 2
+
+
+def test_1080p_content_box_lands_on_the_source_rectangle(tmp_path: Path) -> None:
+    """End to end on pixels: a detector that finds the bright rectangle in the 720p image gives the source rectangle (<1 px)."""
+    v = tmp_path / "hd2.mp4"
+    rect = (300, 150, 900, 300)
+    make_rect_video(v, 1920, 1080, rect)
+    out = tmp_path / "d.jsonl"
+    stub = BrightBoxStub()
+    run_video(stub, v, ["q"], out, log_every=1000)
+    assert stub.shapes[0] == (720, 1280, 3)
+    x0, y0, x1, y1 = rect
+    for q in _quads(out):
+        np.testing.assert_allclose(q, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], atol=1.0)
+
+
+def test_native_matches_the_unresized_behaviour(tmp_path: Path) -> None:
+    v = tmp_path / "hd3.mp4"
+    make_rect_video(v, 1920, 1080, (300, 150, 900, 300))
+    out = tmp_path / "d.jsonl"
+    stub = ShapeStub()
+    summ = run_video(stub, v, ["q"], out, log_every=1000, input_size="native")
+    assert set(stub.shapes) == {(1080, 1920, 3)}
+    for q in _quads(out):  # coordinates are exactly what the predictor returned: no scaling at all
+        np.testing.assert_allclose(q, [[192, 216], [960, 216], [960, 324], [192, 324]], atol=1e-3)
+    assert summ["ms_mean"]["resize"] == 0.0 and summ["scale_xy"] == [1.0, 1.0] and summ["input_size"] == "native"
+    # the frames the predictor gets are the plain decoded frames
+    a = next(iter_frames(v)).rgb
+    b = next(iter_frames(v, net_size=None)).rgb
+    assert a.shape == (1080, 1920, 3) and np.array_equal(a, b)
+
+
+def test_small_non_16_9_source_is_not_enlarged(tmp_path: Path) -> None:
+    v = tmp_path / "wide.mp4"
+    make_rect_video(v, 640, 270, (60, 30, 300, 90))
+    out = tmp_path / "d.jsonl"
+    stub = BrightBoxStub()
+    summ = run_video(stub, v, ["q"], out, log_every=1000)
+    assert set(stub.shapes) == {(270, 640, 3)} and summ["net_input_size"] == [640, 270]
+    assert summ["scale_xy"] == [1.0, 1.0] and summ["ms_mean"]["resize"] == 0.0
+    for q in _quads(out):
+        np.testing.assert_allclose(q, [[60, 30], [300, 30], [300, 90], [60, 90]], atol=1.0)
+
+
+def test_explicit_box_and_non_16_9_big_source(tmp_path: Path) -> None:
+    v = tmp_path / "ultra.mp4"
+    make_rect_video(v, 2560, 1080, (600, 300, 1200, 600))
+    out = tmp_path / "d.jsonl"
+    stub = ShapeStub()
+    run_video(stub, v, ["q"], out, log_every=1000, input_size="auto")
+    assert set(stub.shapes) == {(540, 1280, 3)}
+    for q in _quads(out):
+        np.testing.assert_allclose(q[0], [0.1 * 2560, 0.2 * 1080], atol=0.5)
+    stub2 = ShapeStub()
+    run_video(stub2, v, ["q"], out, log_every=1000, input_size="640x360")
+    assert set(stub2.shapes) == {(270, 640, 3)}
+
+
+def test_track_scales_margin_px_with_the_source_height(tmp_path: Path) -> None:
+    from qts.track import PostConfig, read_sequences, track_sequence, TrackerConfig
+
+    line = lambda i, h: json.dumps({"image": f"f{i}", "frame": i, "pts": i / 25, "size": [int(h * 16 / 9), h], "query": "q", "dets": [{"quad": [[100, 100], [300, 100], [300, 140], [100, 140]], "score": 0.9}]})  # noqa: E731
+    sizes = {}
+    for h in (720, 1080):
+        p = tmp_path / f"p{h}.jsonl"
+        p.write_text("\n".join(line(i, h) for i in range(6)) + "\n")
+        (seq,) = read_sequences(p)
+        traces, _, _ = track_sequence(seq, TrackerConfig(), PostConfig(margin_h=0, margin_w=0, margin_motion=0))
+        mq, q = traces[0].mquads[2], traces[0].quads[2]
+        sizes[h] = float(q[0, 1] - mq[0, 1])  # margin above the quad
+    assert sizes[720] == pytest.approx(1.0, abs=1e-3) and sizes[1080] == pytest.approx(1.5, abs=1e-3)

@@ -1,29 +1,42 @@
 """Video inference: decode a video (streaming), run the QTS model per frame, write per-frame detections as JSONL.
 
     python -m qts.video --video clip.mp4 --ckpt runs/qts_s1/best.pt --query "some string" --query "other" \
-        --out dets.jsonl --device cpu [--start 205 --end 215] [--stride 1] [--threads 4] [--scales 1.0,0.5]
+        --out dets.jsonl --device cpu [--start 205 --end 215] [--stride 1] [--threads 4] [--scales 1.0,0.5] \
+        [--input-size auto|native|1280x720]
 
 Output: the prediction JSONL of ``qts.io`` / ``qts.eval.predictions`` (one line per (frame, query)) with extra keys
 that ``qts.track`` / ``qts.apply`` use::
 
     {"image": "f000012", "frame": 12, "pts": 205.4054, "cut": 0.07, "query": "...", "dets": [...], "ms": 851.2}
 
+* ``size``   [width, height] of the SOURCE video: every quad in ``dets`` is in source pixels (``qts.track`` uses it to scale
+             its few absolute-pixel constants; ``qts.apply`` draws on the source frames),
 * ``frame``  index among the decoded frames of the processed range (0-based, counted from ``--start``),
 * ``pts``    presentation time in seconds in the source file (decoded timestamp, never frame / fps: VFR safe),
 * ``cut``    shot-cut score of the frame against the previous decoded frame (>= 1.0 means a cut),
 * ``ms``     model time of the frame on the first line of the frame, 0.0 on the others (decode excluded).
 
+Network input size (``--input-size``): the deployed network has a fixed input (default box 1280x720) and its run time is
+proportional to the pixels, so a larger source (1080p) is first shrunk to the box (aspect kept, INTER_AREA; portrait
+sources use the transposed box), the model runs on the shrunk image, and the output quads are multiplied back to
+SOURCE pixel coordinates. Sources that already fit are never enlarged. The shrink runs on the decode thread and is timed
+as ``resize`` (decode side: not part of the detection budget, but visible in the timing). ``--scales`` is relative to the
+network input (the shrunk image), e.g. 1080p with ``--scales 1.0,0.5`` runs 1280x720 and 640x360; with ``native`` it is
+relative to the source.
+
 Decoding runs in a background thread (bounded queue) so only the frames in flight are in memory. Per-stage times
-(decode, backbone, query head, decode post-processing, query encoding) and the end-to-end fps are logged and written
-to ``<out>.timing.json``.
+(decode, resize, backbone, query head, decode post-processing, query encoding) and the end-to-end fps are logged and
+written to ``<out>.timing.json``.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import queue
+import re
 import sys
 import threading
 import time
@@ -33,12 +46,67 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import av
+import cv2
 import numpy as np
 
 from qts.io import detection_to_dict
 from qts.types import Detection
 
 log = logging.getLogger(__name__)
+
+
+# ------------------------------------------------------------------------------------------------ input size
+NET_BOX = (1280, 720)  # default network input box (landscape); the deployed CoreML graph has this fixed size
+
+
+@dataclass(frozen=True)
+class InputSize:
+    """``auto``: shrink-only into the default box; ``native``: no resize; ``box``: shrink-only into an explicit WxH box."""
+
+    mode: str = "auto"
+    box: tuple[int, int] = NET_BOX
+
+    def __str__(self) -> str:
+        return self.mode if self.mode != "box" else f"{self.box[0]}x{self.box[1]}"
+
+
+def parse_input_size(spec: str | InputSize | None) -> InputSize:
+    """``auto`` | ``native`` | ``WxH`` (e.g. ``960x544``) -> InputSize."""
+    if isinstance(spec, InputSize):
+        return spec
+    t = (spec or "auto").strip().lower()
+    if t in ("auto", "native"):
+        return InputSize(t)
+    m = re.fullmatch(r"(\d+)\s*[x*]\s*(\d+)", t)
+    if not m or int(m.group(1)) < 8 or int(m.group(2)) < 8:
+        raise ValueError(f"input size must be auto, native or WxH (e.g. 1280x720), got {spec!r}")
+    return InputSize("box", (int(m.group(1)), int(m.group(2))))
+
+
+def plan_resize(width: int, height: int, spec: str | InputSize | None = "auto") -> tuple[int, int]:
+    """Size (w, h) of the image the network sees for a ``width`` x ``height`` source.
+
+    Shrink only: a source that fits the box in both dimensions is returned unchanged (a 640x270 clip is not enlarged).
+    Otherwise the aspect is kept and the size is ``round(src * s)`` with ``s = min(bw / w, bh / h)``; a portrait source
+    (h > w) uses the transposed box. The exact factors ``new / src`` per axis are what ``scale_back`` divides by."""
+    sz = parse_input_size(spec)
+    if sz.mode == "native":
+        return width, height
+    bw, bh = sz.box
+    if height > width and bw > bh:
+        bw, bh = bh, bw
+    if width <= bw and height <= bh:
+        return width, height
+    s = min(bw / width, bh / height)
+    return max(int(round(width * s)), 8), max(int(round(height * s)), 8)
+
+
+def scale_back(dets: list[list[Detection]], sx: float, sy: float) -> list[list[Detection]]:
+    """Map detections from the network-input image to source pixels (``x_src = x_net / sx``). Identity for (1, 1)."""
+    if sx == 1.0 and sy == 1.0:
+        return dets
+    k = np.array([sx, sy], np.float32)
+    return [[dataclasses.replace(d, quad=(np.asarray(d.quad, np.float32) / k).astype(np.float32)) for d in ds] for ds in dets]
 
 
 # ------------------------------------------------------------------------------------------------ decoding
@@ -110,13 +178,20 @@ class CutDetector:
 class Decoded:
     index: int  # 0-based among the frames of the range
     pts: float  # seconds in the source
-    rgb: np.ndarray  # (H, W, 3) uint8
+    rgb: np.ndarray  # (h, w, 3) uint8, the network-input image (the source frame, or shrunk when ``net_size`` is given)
     cut: float  # max cut score since the previously delivered frame
     decode_ms: float  # decode (+ colour conversion + cut score) time of this frame, including skipped frames before it
+    resize_ms: float = 0.0  # time of the shrink to the network input (0.0 when the frame is not resized)
+    src_size: tuple[int, int] = (0, 0)  # (width, height) of the source frame
 
 
-def iter_frames(path: str | Path, start: float = 0.0, end: float | None = None, stride: int = 1) -> Iterator[Decoded]:
-    """Stream frames of ``[start, end)`` in presentation order; every ``stride``-th is delivered."""
+def iter_frames(
+    path: str | Path, start: float = 0.0, end: float | None = None, stride: int = 1, net_size: tuple[int, int] | None = None
+) -> Iterator[Decoded]:
+    """Stream frames of ``[start, end)`` in presentation order; every ``stride``-th is delivered.
+
+    ``net_size`` (w, h): shrink every delivered frame to this size (cv2 INTER_AREA, timed in ``resize_ms``); None or the
+    source size = deliver the source frame untouched."""
     c = av.open(str(path))
     try:
         s = c.streams.video[0]
@@ -139,7 +214,13 @@ def iter_frames(path: str | Path, start: float = 0.0, end: float | None = None, 
             if idx % stride == 0:
                 rgb = fr.to_ndarray(format="rgb24")
                 t_acc += (time.perf_counter() - t0) * 1e3
-                yield Decoded(idx, pts, rgb, cut_acc, t_acc)
+                src = (rgb.shape[1], rgb.shape[0])
+                r_ms = 0.0
+                if net_size is not None and tuple(net_size) != src:
+                    tr = time.perf_counter()
+                    rgb = cv2.resize(rgb, tuple(net_size), interpolation=cv2.INTER_AREA)
+                    r_ms = (time.perf_counter() - tr) * 1e3
+                yield Decoded(idx, pts, rgb, cut_acc, t_acc, r_ms, src)
                 t_acc, cut_acc = 0.0, 0.0
                 t0 = time.perf_counter()
             else:
@@ -246,15 +327,25 @@ def run_video(
     stride: int = 1,
     prefetch: int = 6,
     log_every: int = 25,
+    input_size: str | InputSize = "auto",
 ) -> dict[str, Any]:
-    """Decode -> predict -> write, one frame at a time. Returns the timing summary."""
+    """Decode -> (shrink) -> predict -> map back -> write, one frame at a time. Returns the timing summary.
+
+    ``input_size``: see ``plan_resize``. Quads in the output are always in source-video pixels."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     queries = list(dict.fromkeys(queries))
     stats = StageStats()
     info = probe(video)
     log.info("video %s: %dx%d avg %.3f fps, %.1f s; range [%.2f, %s) stride %d; %d queries", video, info.width, info.height, info.avg_fps, info.duration, start, end, stride, len(queries))
-    pf = _Prefetch(iter_frames(video, start, end, stride), prefetch)
+    insz = parse_input_size(input_size)
+    net_w, net_h = plan_resize(info.width, info.height, insz)
+    sx, sy = net_w / info.width, net_h / info.height
+    log.info(
+        "input size %s: source %dx%d -> network input %dx%d (scale x %.5f, y %.5f)%s; quads are written in source pixels",
+        insz, info.width, info.height, net_w, net_h, sx, sy, "" if (net_w, net_h) != (info.width, info.height) else " [no resize]",
+    )
+    pf = _Prefetch(iter_frames(video, start, end, stride, (net_w, net_h)), prefetch)
     t_wall0 = time.perf_counter()
     t_wait = 0.0
     n_lines = 0
@@ -270,6 +361,7 @@ def run_video(
                     break
                 t_wait += time.perf_counter() - tw
                 dets, tm = predictor.predict(d.rgb, queries)
+                dets = scale_back(dets, d.rgb.shape[1] / d.src_size[0], d.rgb.shape[0] / d.src_size[1])  # exact per-frame factors
                 t_model = sum(v for k, v in tm.items() if k != "per_query" and isinstance(v, (int, float)))
                 if "per_query" in tm:  # plain qts.infer.Predictor timing
                     t_model += float(sum(tm["per_query"]))
@@ -280,6 +372,7 @@ def run_video(
                         "frame": d.index,
                         "pts": round(d.pts, 6),
                         "cut": round(d.cut, 3),
+                        "size": [d.src_size[0], d.src_size[1]],
                         "query": q,
                         "dets": [detection_to_dict(x) for x in ds],
                         "ms": round(t_model if i == 0 else 0.0, 3),
@@ -289,7 +382,7 @@ def run_video(
                 f.flush()
                 t_write = (time.perf_counter() - tw2) * 1e3
                 stats.n += 1
-                stats.add(decode=d.decode_ms, write=t_write, **{k: v for k, v in tm.items() if isinstance(v, (int, float))})
+                stats.add(decode=d.decode_ms, resize=d.resize_ms, write=t_write, **{k: v for k, v in tm.items() if isinstance(v, (int, float))})
                 stats.frame_ms.append(t_model)
                 last_pts = d.pts
                 if stats.n % log_every == 0:
@@ -312,6 +405,10 @@ def run_video(
         "video": str(video),
         "range": [start, end],
         "stride": stride,
+        "input_size": str(insz),
+        "source_size": [info.width, info.height],
+        "net_input_size": [net_w, net_h],
+        "scale_xy": [round(sx, 6), round(sy, 6)],
     }
     log.info("done: %d frames in %.1f s = %.2f fps end-to-end | mean ms/frame: %s", stats.n, wall, summary["e2e_fps"] or 0.0, ", ".join(f"{k} {v:.1f}" for k, v in summary["ms_mean"].items()))
     Path(str(out_path) + ".timing.json").write_text(json.dumps(summary, indent=1) + "\n")
@@ -344,7 +441,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--start", type=float, default=0.0, help="seconds")
     ap.add_argument("--end", type=float, default=None, help="seconds (exclusive)")
     ap.add_argument("--stride", type=int, default=1, help="run the model on every N-th frame (qts.track interpolates the rest)")
-    ap.add_argument("--scales", default="1.0", help="comma-separated input scales, e.g. 1.0,0.5 (detections of all scales are merged)")
+    ap.add_argument(
+        "--input-size", default="auto", metavar="auto|native|WxH",
+        help="size of the image the network sees. auto (default): shrink the frame into 1280x720 (aspect kept, portrait uses 720x1280; "
+        "a source that already fits is never enlarged), so 1080p runs at 1280x720. native: run on the source frame as is. "
+        "WxH: shrink into that box instead (e.g. 960x544). Output quads are always in source-video pixels. The shrink is timed as "
+        "'resize' (decode side)",
+    )
+    ap.add_argument(
+        "--scales", default="1.0",
+        help="comma-separated input scales, e.g. 1.0,0.5 (detections of all scales are merged). Relative to the NETWORK INPUT chosen by "
+        "--input-size, not to the source: on 1080p with auto, 0.5 means 640x360; with native it means 960x540",
+    )
     ap.add_argument("--no-amp", action="store_true")
     ap.add_argument("--no-ema", action="store_true")
     ap.add_argument("--bin-thr", type=float, default=None)
@@ -364,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
         dc.min_score = a.min_score
     pred = Predictor.from_checkpoint(a.ckpt, device=a.device, use_ema=not a.no_ema, amp=not a.no_amp, decode=dc, scales=a.scales)
     log.info("scales %s", pred.scales)
-    run_video(StagedPredictor(pred), a.video, load_queries(a), a.out, a.start, a.end, a.stride)
+    run_video(StagedPredictor(pred), a.video, load_queries(a), a.out, a.start, a.end, a.stride, input_size=a.input_size)
     return 0
 
 
