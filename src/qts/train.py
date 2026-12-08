@@ -29,7 +29,7 @@ import torch
 import yaml
 from torch import nn
 
-from qts.data.dataset import DataConfig, Triple, make_loader, to_device
+from qts.data.dataset import DataConfig, Triple, make_loader, make_view_loader, resolve_views, to_device
 from qts.data.glyphs import GlyphRenderer
 from qts.model.config import ModelConfig
 from qts.model.decode import DecodeConfig
@@ -284,6 +284,8 @@ def run_eval(model: QTSModel, cfg: Config, step: int, out_dir: Path, writer: Any
 
 
 # ----------------------------------------------------------------------------- main loop
+VIEW_LOG_KEYS = ("loss", "geo", "geo_corner_err_h", "geo_edge_err_h", "match_focal", "match_dice", "align")  # per-view-kind log means
+
 def train(
     cfg: Config, resume: str | None = None, fixed: Sequence[Triple] | None = None, init: str | None = None
 ) -> dict[str, Any]:
@@ -376,9 +378,23 @@ def train(
             },
         )  # fmt: skip
 
-    loader = make_loader(cfg.data, tc.batch_size, tc.steps * tc.batch_size, step * tc.batch_size, fixed=fixed)
-    log.info("training %d -> %d steps, batch %d x %d queries, crop %s, %d loader workers", step, tc.steps, tc.batch_size,
-             cfg.data.enc.num_queries, "fixed" if fixed is not None else cfg.data.aug.crop, loader.num_workers)  # fmt: skip
+    views = resolve_views(cfg.data)
+    cfg.data.views = views  # (a config file gives plain dicts)
+    if views:
+        loader = make_view_loader(cfg.data, tc.steps, step, fixed=fixed)
+        log.info("training %d -> %d steps, %d queries per image, %d loader workers; mixed views (train.batch_size unused): %s", step,
+                 tc.steps, cfg.data.enc.num_queries, loader.num_workers, "; ".join(
+                     f"{v.name} {v.mode}{'' if v.mode == 'full' else tuple(v.aug_config(cfg.data.aug).crop)} batch {v.batch_size} p {v.prob / sum(w.prob for w in views):.2f}"
+                     for v in views))  # fmt: skip
+    else:
+        loader = make_loader(cfg.data, tc.batch_size, tc.steps * tc.batch_size, step * tc.batch_size, fixed=fixed)
+        log.info("training %d -> %d steps, batch %d x %d queries, crop %s, %d loader workers", step, tc.steps, tc.batch_size,
+                 cfg.data.enc.num_queries, "fixed" if fixed is not None else cfg.data.aug.crop, loader.num_workers)  # fmt: skip
+    view_names = [v.name for v in views]
+    view_sums: dict[str, dict[str, torch.Tensor]] = {}  # per view kind, over the current log window
+    view_n: dict[str, int] = {}
+    view_steps_total: dict[str, int] = {n: 0 for n in view_names}  # steps per kind since this process started
+    n_images = 0
     model.train()
     sums: dict[str, torch.Tensor] = {}
     n_acc = 0
@@ -397,6 +413,8 @@ def train(
         t_fetch = time.perf_counter()
         t_data += t_fetch - t_last
         worker_t += batch.pop("timing")
+        view_name = view_names[int(batch.pop("view"))] if views else ""
+        n_batch = len(batch["image"])
         batch = to_device(batch, device)
         lr = lr_at(step, tc)
         for g in opt.param_groups:
@@ -442,6 +460,14 @@ def train(
         logs["grad_skipped"] = (~finite).float()
         for k, v in logs.items():
             sums[k] = sums.get(k, 0.0) + v.float()
+        if views:
+            vs = view_sums.setdefault(view_name, {})
+            for k in VIEW_LOG_KEYS:
+                if k in logs:
+                    vs[k] = vs.get(k, 0.0) + logs[k].float()
+            view_n[view_name] = view_n.get(view_name, 0) + 1
+            view_steps_total[view_name] += 1
+        n_images += n_batch
         n_acc += 1
         now = time.perf_counter()
         t_total += now - t_last
@@ -469,8 +495,23 @@ def train(
                 "" if "distill" not in avg else " | distill {:.3f} (P {:.3f} cos-text {:.2f} feat {:.3f} align-kl {:.3f} match {:.4f} geo {:.3f})".format(
                     avg["distill"], avg["d_p"], avg["d_p_cos_text"], avg.get("d_feat", float("nan")), avg.get("d_align", float("nan")),
                     avg["d_match"], avg.get("d_geo", float("nan"))),
-                its, its * tc.batch_size, data_frac * 100, wt[0], wt[1], wt[2], mem,
+                its, n_images / max(t_total, 1e-9), data_frac * 100, wt[0], wt[1], wt[2], mem,
             )  # fmt: skip
+            if views:
+                parts = []
+                for name in view_names:
+                    n = view_n.get(name, 0)
+                    va = {k: float(v) / n for k, v in view_sums.get(name, {}).items()} if n else {}
+                    parts.append(
+                        f"{name}: {n} steps ({view_steps_total[name]} total) loss {va.get('loss', float('nan')):.4f} "
+                        f"geo {va.get('geo', float('nan')):.3f} (corner {va.get('geo_corner_err_h', float('nan')):.2f}h "
+                        f"edge {va.get('geo_edge_err_h', float('nan')):.2f}h) match {va.get('match_focal', float('nan')):.4f} "
+                        f"align {va.get('align', float('nan')):.3f}")  # fmt: skip
+                    if writer is not None:
+                        for k, v in va.items():
+                            writer.add_scalar(f"train_view/{name}/{k}", v, step)
+                        writer.add_scalar(f"train_view/{name}/steps", n, step)
+                log.info("views @ step %d | %s", step, " | ".join(parts))
             if writer is not None:
                 for k, v in avg.items():
                     writer.add_scalar(f"train/{k}", v, step)
@@ -479,7 +520,8 @@ def train(
                 writer.add_scalar("perf/gpu_mem_gb", mem, step)
                 writer.add_scalar("train/lr", lr, step)
             history.append({"step": step, "it_per_s": its, "data_frac": data_frac, **avg})
-            sums, n_acc, t_data, t_total = {}, 0, 0.0, 0.0
+            sums, n_acc, t_data, t_total, n_images = {}, 0, 0.0, 0.0, 0
+            view_sums, view_n = {}, {}
             worker_t = torch.zeros(3)
         if step % tc.ckpt_every == 0 or step == tc.steps:
             checkpoint("last.pt")

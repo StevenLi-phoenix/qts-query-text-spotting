@@ -14,6 +14,8 @@
 #   25 %  upright area-resampled down-scale by 0.75 .. 1.0 (p_shrink / shrink; the resize qts.infer uses)
 #   24 %  resampling warps (rotation, perspective) at scale 0.6 .. 1.5 (was 0.7 .. 1.4)
 #   36 %  plain crops at native scale
+# Mixed view sizes (data.views, below): half of the steps are 16 x 640x640 crops, half are 6 x whole 736x1280 frames
+# (full-frame views; boxes of long subtitle lines are never cut and the global attention sees the deployment grid).
 # 250k steps is about 17 h at 4.1 it/s (batch 16 x 6 queries, chain check on), plus the periodic evals
 # (run at train.eval_scales; data/eval/ksp_subs is included to watch large, long and vertical subtitles).
 #
@@ -115,6 +117,36 @@ data:
     shrink:
     - 0.75
     - 1.0
+  # Mixed view sizes (qts.data.dataset.ViewConfig). Each step draws ONE view kind by `prob`; all images of a
+  # batch share its size; `batch_size` here replaces train.batch_size (which is then unused). Set the sizes
+  # to what fits in GPU memory. `aug:` overrides data.aug fields for that view.
+  #   crop640: the classic 640x640 crop with data.aug as above (rotation / scale / shrink variety).
+  #   full:    the whole 1280x720 synthetic frame, zero-padded to 736x1280 like qts.infer. Long subtitle
+  #            lines are seen unbroken and the aggregator's global attention trains on the deployment token
+  #            grid. No resampling by default (p_warp 0: pixels and boxes are the generator's own); raise
+  #            p_warp for a mild rotation / scale / perspective of the whole frame.
+  # Remove this list to get the plain single-size stream (crop 640x640, train.batch_size).
+  views:
+  - name: crop640
+    mode: crop
+    crop:
+    - 640
+    - 640
+    batch_size: 16
+    prob: 0.5
+  - name: full
+    mode: full
+    batch_size: 6
+    prob: 0.5
+    aug:
+      p_warp: 0.0
+      small_angle: 5.0
+      p_any_angle: 0.0
+      scale:
+      - 0.9
+      - 1.1
+      p_perspective: 0.3
+      perspective: 0.05
   enc:
     stride: 4
     max_len: 64

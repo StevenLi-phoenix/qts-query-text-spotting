@@ -17,7 +17,7 @@ import importlib.util
 import logging
 import time
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,40 @@ from qts.types import FrameLabel, QueryTarget
 log = logging.getLogger(__name__)
 
 Triple = tuple[np.ndarray, FrameLabel, list[QueryTarget]]
+
+
+@dataclass
+class ViewConfig:
+    """One kind of training view of a mixed-view run (``DataConfig.views``).
+
+    Every batch has exactly one view kind (so all its images share one size); the kind of step ``s`` is drawn
+    from ``prob`` with a generator seeded by (``data.seed``, ``s``). ``aug`` holds overrides of the
+    ``data.aug`` fields for this view (e.g. ``{p_warp: 0.1}``). ``mode: full`` takes the whole generated frame
+    (see ``AugConfig.full``): there ``p_warp`` defaults to 0 and ``p_shrink`` is always 0, ``crop`` is unused.
+    """
+
+    name: str = ""
+    mode: str = "crop"  # crop | full
+    crop: tuple[int, int] | None = None  # (height, width) of a crop view; None = data.aug.crop
+    batch_size: int = 16
+    prob: float = 1.0  # relative weight (normalised over all views)
+    aug: dict[str, Any] = field(default_factory=dict)
+
+    def aug_config(self, base: AugConfig) -> AugConfig:
+        """``data.aug`` with this view's mode, crop and overrides applied."""
+        if self.mode not in ("crop", "full"):
+            raise ValueError(f"view {self.name!r}: mode must be 'crop' or 'full', got {self.mode!r}")
+        known = {f.name for f in fields(AugConfig)}
+        bad = sorted(set(self.aug) - known)
+        if bad:
+            raise KeyError(f"view {self.name!r}: unknown aug keys {bad}")
+        over = {k: tuple(v) if isinstance(v, list) else v for k, v in self.aug.items()}
+        if self.mode == "full":
+            over = {"p_warp": 0.0, **{k: v for k, v in over.items() if k not in ("full", "p_shrink", "crop")}}
+            return replace(base, **{**over, "full": True, "p_shrink": 0.0})
+        if self.crop is not None:
+            over["crop"] = tuple(self.crop)
+        return replace(base, **over)
 
 
 @dataclass
@@ -57,6 +91,42 @@ class DataConfig:
     glyph_bucket: int = 256
     aug: AugConfig = field(default_factory=AugConfig)
     enc: EncodeConfig = field(default_factory=EncodeConfig)
+    # Mixed view sizes: empty = every batch is ``train.batch_size`` views of ``aug`` (the classic stream).
+    # Otherwise each step draws one ViewConfig, whose ``batch_size`` replaces ``train.batch_size``;
+    # sample index = step * max(batch sizes) + position, so a resumed run replays the same stream.
+    views: list[ViewConfig] = field(default_factory=list)
+
+
+def resolve_views(cfg: DataConfig) -> list[ViewConfig]:
+    """``cfg.views`` as ViewConfig objects (a config file / override gives plain dicts); names are filled in."""
+    out: list[ViewConfig] = []
+    for i, v in enumerate(cfg.views):
+        if isinstance(v, dict):
+            unknown = sorted(set(v) - {f.name for f in fields(ViewConfig)})
+            if unknown:
+                raise KeyError(f"unknown data.views keys {unknown}")
+            v = dict(v)
+            if v.get("crop") is not None:
+                v["crop"] = tuple(v["crop"])
+            v = ViewConfig(**v)
+        if not v.name:
+            v = replace(v, name=f"{v.mode}{i}")
+        if v.batch_size < 1 or v.prob < 0:
+            raise ValueError(f"view {v.name!r}: batch_size must be >= 1 and prob >= 0")
+        v.aug_config(cfg.aug)  # validates
+        out.append(v)
+    if out and sum(v.prob for v in out) <= 0:
+        raise ValueError("data.views: probabilities sum to 0")
+    if len({v.name for v in out}) != len(out):
+        raise ValueError(f"data.views: duplicate names {[v.name for v in out]}")
+    return out
+
+
+def view_schedule(cfg: DataConfig, step: int, views: Sequence[ViewConfig] | None = None) -> int:
+    """Index of the view kind of training step ``step`` (a pure function of ``data.seed`` and the step)."""
+    views = resolve_views(cfg) if views is None else views
+    p = np.array([v.prob for v in views], np.float64)
+    return int(np.random.default_rng([cfg.seed, 31337, step]).choice(len(views), p=p / p.sum()))
 
 
 def load_object(spec: str) -> Any:
@@ -95,6 +165,7 @@ class QTSDataset(Dataset):
         self._sample_queries: Callable[..., list[QueryTarget]] | None = None
         self._items: list[Any] | None = None
         self._clip_cache: tuple[int, Any] | None = None
+        self._view_augs = [v.aug_config(cfg.aug) for v in resolve_views(cfg)]
 
     def __len__(self) -> int:
         return self.length
@@ -134,9 +205,12 @@ class QTSDataset(Dataset):
             return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), item.label, None if cfg.resample_queries else item.queries
         raise ValueError(f"unknown data source {cfg.source!r}")
 
-    def __getitem__(self, idx: int) -> dict[str, np.ndarray]:
+    def __getitem__(self, key: int | tuple[int, int]) -> dict[str, np.ndarray]:
+        """``key`` is a sample index, or (sample index, view kind) under ``data.views``."""
         cfg = self.cfg
         t0 = time.perf_counter()
+        idx, view = key if isinstance(key, tuple) else (key, -1)
+        aug_cfg = cfg.aug if view < 0 else self._view_augs[view]
         if self.fixed is not None:
             image, label, queries = self.fixed[idx % len(self.fixed)]
             t1 = t2 = time.perf_counter()
@@ -145,13 +219,15 @@ class QTSDataset(Dataset):
             image, label, queries = self._frame(idx, rng)
             t1 = time.perf_counter()
             if self.augment and queries is None:
-                image, label, _ = random_view(image, label, rng, cfg.aug)
+                image, label, _ = random_view(image, label, rng, aug_cfg)
             if queries is None:
                 queries = self._sampler()(label, rng, cfg.enc.num_queries, max_len=cfg.enc.max_len)
             t2 = time.perf_counter()
         sample = encode_sample(pad_to_multiple(image), label, queries, cfg.enc)
         t3 = time.perf_counter()
         sample["timing"] = np.array([t1 - t0, t2 - t1, t3 - t2], np.float32)  # generate, augment+queries, encode
+        if view >= 0:
+            sample["view"] = np.array(view, np.int64)
         return sample
 
 
@@ -235,6 +311,8 @@ class _Collator:
             "span_full": torch.from_numpy(np.stack([s["span_full"] for s in samples])),
             "timing": torch.from_numpy(np.stack([s["timing"] for s in samples]).mean(0)),
         }
+        if "view" in samples[0]:  # mixed views: one kind per batch
+            batch["view"] = torch.from_numpy(np.asarray(samples[0]["view"]))
         return batch
 
 
@@ -246,6 +324,25 @@ class _RangeSampler(Sampler[int]):
 
     def __iter__(self) -> Iterator[int]:
         return iter(range(self.start, self.stop))
+
+    def __len__(self) -> int:
+        return max(self.stop - self.start, 0)
+
+
+class _ViewBatchSampler:
+    """Batches of (sample index, view kind) for ``data.views``: step ``s`` is one view kind drawn from the
+    configured probabilities, ``batch_size`` of that kind, indices ``s * max_batch + 0..batch-1``."""
+
+    def __init__(self, cfg: DataConfig, start_step: int, stop_step: int) -> None:
+        self.cfg, self.start, self.stop = cfg, start_step, stop_step
+        self.views = resolve_views(cfg)
+        self.stride = max(v.batch_size for v in self.views)
+
+    def __iter__(self) -> Iterator[list[tuple[int, int]]]:
+        for step in range(self.start, self.stop):
+            kind = view_schedule(self.cfg, step, self.views)
+            base = step * self.stride
+            yield [(base + i, kind) for i in range(self.views[kind].batch_size)]
 
     def __len__(self) -> int:
         return max(self.stop - self.start, 0)
@@ -278,6 +375,26 @@ def make_loader(
         collate_fn=make_collate(cfg),
         pin_memory=True,
         drop_last=True,
+        persistent_workers=workers > 0,
+        prefetch_factor=cfg.prefetch_factor if workers > 0 else None,
+        worker_init_fn=_worker_init if workers > 0 else None,
+    )
+
+
+def make_view_loader(
+    cfg: DataConfig, total_steps: int, start_step: int = 0, fixed: Sequence[Triple] | None = None, augment: bool = True
+) -> DataLoader:
+    """Loader for ``data.views``: batches of one view kind each, ``batch["view"]`` is the kind's index in
+    ``resolve_views(cfg)``. The stream is a function of (seed, step), so ``start_step`` resumes a run."""
+    sampler = _ViewBatchSampler(cfg, start_step, total_steps)
+    dataset = QTSDataset(cfg, total_steps * sampler.stride, fixed=fixed, augment=augment)
+    workers = cfg.num_workers
+    return DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        num_workers=workers,
+        collate_fn=make_collate(cfg),
+        pin_memory=True,
         persistent_workers=workers > 0,
         prefetch_factor=cfg.prefetch_factor if workers > 0 else None,
         worker_init_fn=_worker_init if workers > 0 else None,

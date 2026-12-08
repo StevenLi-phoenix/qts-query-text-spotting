@@ -34,6 +34,11 @@ class AugConfig:
     # 0.75 (16 px text becomes 12 px). Drawn before the other choices; 0 = off.
     p_shrink: float = 0.0
     shrink: tuple[float, float] = (0.6, 0.85)
+    # full-frame view: the whole generated frame is the view (``crop`` is ignored, the view has the size of the
+    # frame; ``dataset.pad_to_multiple`` then pads it like ``qts.infer`` does). The only resampling is the
+    # optional warp ``p_warp`` (rotation about the frame centre, ``scale``, ``perspective``); ``p_shrink`` and
+    # ``focus_text`` do not apply.
+    full: bool = False
 
 
 def transform_quads(quads: np.ndarray, m: np.ndarray) -> np.ndarray:
@@ -123,10 +128,54 @@ def apply_view(
     return out, FrameLabel(instances=instances, ignore=ignore)
 
 
+def _warp_matrix(
+    rng: np.random.Generator, cfg: AugConfig, centre: np.ndarray, size: tuple[int, int]
+) -> tuple[np.ndarray, float, float, float]:
+    """Random rotation + scale about ``centre`` (source pixels) landing on the middle of a (height, width)
+    view, plus an optional corner-jitter perspective. Returns (matrix, angle, scale, perspective flag)."""
+    ch, cw = size
+    angle = rng.uniform(-180, 180) if rng.random() < cfg.p_any_angle else rng.uniform(-cfg.small_angle, cfg.small_angle)
+    scale = float(np.exp(rng.uniform(np.log(cfg.scale[0]), np.log(cfg.scale[1]))))
+    a = np.deg2rad(angle)
+    rot = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]]) * np.array([scale, scale, 1])[:, None]
+    rot[2, 2] = 1.0
+    to_origin = np.array([[1, 0, -centre[0]], [0, 1, -centre[1]], [0, 0, 1]], np.float64)
+    to_view = np.array([[1, 0, cw / 2], [0, 1, ch / 2], [0, 0, 1]], np.float64)
+    m = to_view @ rot @ to_origin
+    persp = 0.0
+    if rng.random() < cfg.p_perspective:
+        src = np.array([[0, 0], [cw, 0], [cw, ch], [0, ch]], np.float32)
+        dst = src + (rng.uniform(-cfg.perspective, cfg.perspective, (4, 2)) * np.array([cw, ch])).astype(np.float32)
+        pm = cv2.getPerspectiveTransform(src, dst).astype(np.float64)
+        m = pm @ m
+        persp = 1.0
+    return m, float(angle), scale, persp
+
+
+def full_view(
+    image: np.ndarray, label: FrameLabel, rng: np.random.Generator, cfg: AugConfig
+) -> tuple[np.ndarray, FrameLabel, dict[str, float]]:
+    """The whole frame as the view. Without a warp (the default, ``p_warp`` 0) the pixels and the quadrilaterals
+    are the generator's own; the label only goes through ``apply_view``'s border rule (visibility scaled by the
+    fraction inside the frame). With probability ``p_warp``: a mild rotation / scale / perspective whose output
+    has the size of the frame. No random draw is made when ``p_warp`` is 0."""
+    ih, iw = image.shape[:2]
+    info = {"warp": 0.0, "angle": 0.0, "scale": 1.0, "perspective": 0.0}
+    if cfg.p_warp <= 0 or rng.random() >= cfg.p_warp:
+        view, lab = apply_view(image, label, np.eye(3), (ih, iw))
+        return view, lab, info
+    m, angle, scale, persp = _warp_matrix(rng, cfg, np.array([iw / 2, ih / 2]), (ih, iw))
+    info.update(warp=1.0, angle=angle, scale=scale, perspective=persp)
+    view, lab = apply_view(image, label, m, (ih, iw), rng)
+    return view, lab, info
+
+
 def random_view(
     image: np.ndarray, label: FrameLabel, rng: np.random.Generator, cfg: AugConfig
 ) -> tuple[np.ndarray, FrameLabel, dict[str, float]]:
     """Sample a training view. Returns the view, its label and the parameters (for logging / debugging)."""
+    if cfg.full:
+        return full_view(image, label, rng, cfg)
     ch, cw = cfg.crop
     ih, iw = image.shape[:2]
     info = {"warp": 0.0, "angle": 0.0, "scale": 1.0, "perspective": 0.0}
@@ -159,20 +208,7 @@ def random_view(
         view, _ = apply_view(small, FrameLabel(instances=[], ignore=[]), shift, (ch, cw))  # lossless paste
         info.update(warp=1.0, scale=scale, shrink=1.0)
         return view, lab, info
-    angle = rng.uniform(-180, 180) if rng.random() < cfg.p_any_angle else rng.uniform(-cfg.small_angle, cfg.small_angle)
-    scale = float(np.exp(rng.uniform(np.log(cfg.scale[0]), np.log(cfg.scale[1]))))
-    a = np.deg2rad(angle)
-    rot = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]]) * np.array([scale, scale, 1])[:, None]
-    rot[2, 2] = 1.0
-    to_origin = np.array([[1, 0, -centre[0]], [0, 1, -centre[1]], [0, 0, 1]], np.float64)
-    to_view = np.array([[1, 0, cw / 2], [0, 1, ch / 2], [0, 0, 1]], np.float64)
-    m = to_view @ rot @ to_origin
-    info.update(warp=1.0, angle=float(angle), scale=scale)
-    if rng.random() < cfg.p_perspective:
-        src = np.array([[0, 0], [cw, 0], [cw, ch], [0, ch]], np.float32)
-        dst = src + (rng.uniform(-cfg.perspective, cfg.perspective, (4, 2)) * np.array([cw, ch])).astype(np.float32)
-        pm = cv2.getPerspectiveTransform(src, dst).astype(np.float64)
-        m = pm @ m
-        info["perspective"] = 1.0
+    m, angle, scale, persp = _warp_matrix(rng, cfg, centre, (ch, cw))
+    info.update(warp=1.0, angle=angle, scale=scale, perspective=persp)
     view, lab = apply_view(image, label, m, (ch, cw), rng)
     return view, lab, info
