@@ -30,6 +30,7 @@ def cmd_score(a: argparse.Namespace) -> int:
         only_predicted_queries=a.only_predicted_queries,
         tracking=not a.no_tracking,
         jitter_gap=a.jitter_gap,
+        limit=a.limit or None,
         name=a.name or "",
     )
     rep = score(Path(a.eval), Path(a.pred), cfg)
@@ -91,6 +92,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="largest frame distance of a jitter pair (default 1: strictly consecutive frames)",
+    )
+    s.add_argument(
+        "--limit", type=int, default=0, help="only the first N items of the index (match a prediction made with --limit)"
     )
     s.add_argument("--no-tracking", action="store_true", help="skip IDF1 / jitter")
     s.set_defaults(fn=cmd_score)

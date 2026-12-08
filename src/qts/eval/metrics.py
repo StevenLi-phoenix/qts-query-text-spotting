@@ -59,6 +59,7 @@ class ScoreConfig:
     max_dets: int = 50
     tracking: bool = True
     jitter_gap: int = 1  # largest frame distance of a jitter pair (1 = strictly consecutive frames)
+    limit: int | None = None  # only the first N items of the index (a prediction made with ``--limit N``)
     name: str = ""
 
     @property
@@ -443,6 +444,7 @@ def score_cases(
             "height_bins": list(cfg.height_bins),
             "group_by": list(cfg.group_by),
             "max_dets": cfg.max_dets,
+            "limit": cfg.limit,
         },
         "counts": {
             "n_items": stats.n_items if stats else None,
@@ -467,6 +469,8 @@ def score(eval_root: Path, pred_path: Path, cfg: ScoreConfig | None = None) -> d
     cfg = cfg or ScoreConfig()
     t0 = time.time()
     items: list[EvalItem] = list(read_index(eval_root))
+    if cfg.limit is not None:
+        items = items[: cfg.limit]
     preds = read_predictions(pred_path)
     cases, stats = build_cases(
         items, preds, cfg.iou_thrs, cfg.only_queries or None, cfg.only_predicted_queries, cfg.max_dets

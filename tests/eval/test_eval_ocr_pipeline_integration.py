@@ -1,4 +1,8 @@
-"""End to end: render text, run the real OCR worker (``.venv-ocr``, GPU), match, score. Needs the OCR env + models."""
+"""End to end: render text, run the real OCR worker (``.venv-ocr``), match, score. Needs the OCR env + models.
+
+The worker runs on the CPU provider (``--cpu``): the default is onnxruntime CUDA, which fails to start whenever the GPU is
+absent or (as during training runs) has no free memory, and a one-frame test needs no GPU.
+"""
 
 from __future__ import annotations
 
@@ -54,7 +58,8 @@ def test_worker_baseline_score_roundtrip(tmp_path: Path) -> None:
         [item("frames/a.png", [pos(Q, [rect(x, y, w, h)]), neg(NEAR, "substitute")], clip="c", frame=0)],
     )
     out = tmp_path / "pred.jsonl"
-    assert main(["ocr-baseline", "--eval", str(tmp_path), "--out", str(out), "--config", "orig"]) == 0
+    argv = ["ocr-baseline", "--eval", str(tmp_path), "--out", str(out), "--config", "orig", "--cpu", "--threads", "2"]
+    assert main(argv) == 0
     preds = read_predictions(out)
     assert (tmp_path / "pred.timing.json").exists()
     pos_dets, neg_dets = preds[("frames/a.png", Q)].dets, preds[("frames/a.png", NEAR)].dets

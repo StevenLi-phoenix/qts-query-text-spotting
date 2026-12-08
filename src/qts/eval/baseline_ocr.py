@@ -318,6 +318,9 @@ def ocr_python() -> str:
 def run_worker(args: list[str], python: str | None = None) -> None:
     py = python or ocr_python()
     env = dict(os.environ)
+    if "--threads" in args:  # also cap the BLAS / OpenMP pools of the worker process
+        n = args[args.index("--threads") + 1]
+        env.update(OMP_NUM_THREADS=n, MKL_NUM_THREADS=n, OPENBLAS_NUM_THREADS=n)
     env["PYTHONPATH"] = str(REPO / "src") + os.pathsep + env.get("PYTHONPATH", "")
     cmd = [py, "-m", "qts.eval.ocr_worker", *args]
     log.info("running OCR worker: %s", " ".join(cmd))
@@ -385,6 +388,8 @@ def run(a: argparse.Namespace) -> int:
                 "--box-thresh",
                 str(a.box_thresh),
                 *(["--cls"] if a.cls else []),
+                *(["--cpu"] if a.cpu else []),
+                *(["--threads", str(a.threads)] if a.threads else []),
             ],
             a.ocr_python,
         )
@@ -396,6 +401,8 @@ def run(a: argparse.Namespace) -> int:
         "config": a.config,
         "ocr_model": f"PP-OCR{a.ocr_version}-{a.ocr_model}",
         "n_frames": len(ms),
+        "device": "cpu" if a.cpu else "OCR worker default (GPU if usable)",
+        "threads": a.threads or None,
         "ms_per_frame_mean": float(np.mean(ms)) if ms else None,
         "ms_per_frame_p95": float(np.percentile(ms, 95)) if ms else None,
     }
@@ -457,6 +464,8 @@ def register(sub: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--cls", action="store_true", help="enable the 0/180 degree line classifier (off: upright text)"
     )
+    p.add_argument("--cpu", action="store_true", help="run the OCR worker on the CPU provider only (no GPU)")
+    p.add_argument("--threads", type=int, default=0, help="CPU threads of the OCR worker (0 = all cores)")
     p.add_argument("--viz", help="write overlay images (OCR lines grey, matches green) to this directory")
     p.add_argument("--viz-min-score", type=float, default=0.0)
     p.set_defaults(fn=run)

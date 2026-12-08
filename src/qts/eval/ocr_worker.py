@@ -39,6 +39,7 @@ def make_engine(
     box_thresh: float = 0.5,
     unclip: float = 1.6,
     gpu: bool = True,
+    threads: int = 0,
 ) -> Any:
     import onnxruntime as ort
 
@@ -74,6 +75,9 @@ def make_engine(
         "EngineConfig.onnxruntime.use_cuda": gpu,
         "EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search": "HEURISTIC",
     }
+    if threads > 0:  # cap the CPU threads of onnxruntime (default: every core)
+        params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
+        params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
     return RapidOCR(params=params)
 
 
@@ -173,8 +177,11 @@ def run(a: argparse.Namespace) -> int:
     if a.limit:
         names = names[: a.limit]
     t0 = time.time()
+    if a.threads > 0:
+        cv2.setNumThreads(a.threads)
+    log.info("provider: %s, threads: %s", "CPU" if a.cpu else "CUDA", a.threads or "all")
     engine = make_engine(
-        Path(a.model_dir), a.version, a.model, a.cls, a.det_thresh, a.box_thresh, a.unclip, not a.cpu
+        Path(a.model_dir), a.version, a.model, a.cls, a.det_thresh, a.box_thresh, a.unclip, not a.cpu, a.threads
     )
     warm = np.full((720, 1280, 3), 32, dtype=np.uint8)
     cv2.putText(warm, "warm up 123 abc", (100, 300), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 3)
@@ -191,7 +198,8 @@ def run(a: argparse.Namespace) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tile = tuple(int(x) for x in a.tile.split("x"))
     ms_all: list[float] = []
-    with out_path.open("w", encoding="utf-8") as f:
+    tmp_path = out_path.with_name(out_path.name + ".part")  # renamed when complete: an interrupted run leaves no cache
+    with tmp_path.open("w", encoding="utf-8") as f:
         for k, name in enumerate(names):
             path = Path(name) if root is None or Path(name).is_absolute() else root / name
             img = cv2.imread(str(path), cv2.IMREAD_COLOR)
@@ -211,6 +219,7 @@ def run(a: argparse.Namespace) -> int:
             )
             if (k + 1) % 50 == 0 or k + 1 == len(names):
                 log.info("%d/%d images, mean %.1f ms/frame", k + 1, len(names), float(np.mean(ms_all)))
+    tmp_path.replace(out_path)
     log.info(
         "wrote %s (%d images, %.1f ms/frame mean, p95 %.1f)",
         out_path,
@@ -231,7 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--version", choices=["v4", "v5", "v6"], default="v6")
     p.add_argument("--model", choices=["tiny", "small", "medium", "mobile", "server"], default="medium")
     p.add_argument("--cls", action="store_true", help="enable the 0/180 degree text-line classifier")
-    p.add_argument("--cpu", action="store_true")
+    p.add_argument("--cpu", action="store_true", help="CPU provider only (no CUDA)")
+    p.add_argument("--threads", type=int, default=0, help="onnxruntime / OpenCV CPU threads (0 = all cores)")
     p.add_argument("--det-thresh", type=float, default=0.3)
     p.add_argument("--box-thresh", type=float, default=0.5)
     p.add_argument("--unclip", type=float, default=1.6)
