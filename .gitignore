@@ -12,3 +12,4 @@ runs/
 .ruff_cache/
 assets/
 logs/
+.venv-ocr/
