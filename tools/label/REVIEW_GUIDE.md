@@ -54,6 +54,14 @@ Rules (from the design spec):
   motion), shape and length match, no contradicting characters.  Say why in `note`.
 * **Legible only after brightness stretch** (fade-to-black frames, near-black screens) is `unsure`; legible in the 1:1
   image without help is `sure`.
+* **Same object as a legible neighbour = `sure`.**  When the line is clearly present with at least about half of its
+  characters visible, and it is the same moving object that reads as the target in a nearby frame of your chunk (follow
+  it through the frames / time strips), mark it `sure` even if other plates or markers overlap its middle.  These
+  overlapped-but-present plates are exactly the cases the model must be scored on; `unsure` removes them from the score.
+  Keep `unsure` for lines that are fading out / nearly invisible, motion-smeared beyond reading, or whose identity you
+  cannot tie to a legible frame.
+* The source video is **not** redacted: nothing in it has been mosaicked.  A faint band where a plate was is the game
+  fading the plate out (label it `unsure` while a trace is visible), not a mosaic.
 * Nothing supports it (a red smear, another name, no line there) — do **not** label it.
 Never mark `sure` because a candidate's `text=` or `src` says so: those are machine guesses and are often wrong.
 
