@@ -13,3 +13,5 @@ __pycache__/
 /assets/
 /logs/
 .venv-ocr/
+.venv-coreml/
+/tools/bench_mac/dist/
