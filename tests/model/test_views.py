@@ -7,11 +7,17 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import stub_synth
 import torch
 
 from qts.data.augment import AugConfig, full_view, random_view
-from qts.data.dataset import DataConfig, QTSDataset, ViewConfig, make_loader, make_view_loader, resolve_views, view_schedule
+from qts.data.dataset import (
+    DataConfig,
+    QTSDataset,
+    ViewConfig,
+    make_view_loader,
+    resolve_views,
+    view_schedule,
+)
 from qts.model.config import ModelConfig
 from qts.train import Config, load_config, train
 
