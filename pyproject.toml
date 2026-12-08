@@ -1,0 +1,39 @@
+[project]
+name = "qts"
+version = "0.1.0"
+description = "Query-conditioned text spotting: locate a query string in video frames (end-to-end, trained from scratch)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.6",
+    "torchvision",
+    "numpy",
+    "opencv-python-headless",
+    "pillow",
+    "fonttools",
+    "av",
+    "shapely",
+    "pyyaml",
+    "tqdm",
+    "tensorboard",
+    "scipy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "black", "isort"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.black]
+line-length = 110
+
+[tool.pytest.ini_options]
+markers = ["unit", "integration"]
+testpaths = ["tests"]

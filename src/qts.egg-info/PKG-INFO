@@ -1,0 +1,22 @@
+Metadata-Version: 2.4
+Name: qts
+Version: 0.1.0
+Summary: Query-conditioned text spotting: locate a query string in video frames (end-to-end, trained from scratch)
+Requires-Python: <3.13,>=3.12
+Requires-Dist: torch>=2.6
+Requires-Dist: torchvision
+Requires-Dist: numpy
+Requires-Dist: opencv-python-headless
+Requires-Dist: pillow
+Requires-Dist: fonttools
+Requires-Dist: av
+Requires-Dist: shapely
+Requires-Dist: pyyaml
+Requires-Dist: tqdm
+Requires-Dist: tensorboard
+Requires-Dist: scipy
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"
+Requires-Dist: ruff; extra == "dev"
+Requires-Dist: black; extra == "dev"
+Requires-Dist: isort; extra == "dev"
