@@ -11,7 +11,7 @@
 #
 # What changes against configs/qts_verify.yaml: the geometry loss weight (loss.w_geo 1 -> 3) and the scale
 # distribution of the training views (data.aug):
-#   40 %  upright area-resampled down-scale by 0.6 .. 1.0 (p_shrink / shrink; the resize qts.infer uses)
+#   25 %  upright area-resampled down-scale by 0.75 .. 1.0 (p_shrink / shrink; the resize qts.infer uses)
 #   24 %  resampling warps (rotation, perspective) at scale 0.6 .. 1.5 (was 0.7 .. 1.4)
 #   36 %  plain crops at native scale
 # 250k steps is about 17 h at 4.1 it/s (batch 16 x 6 queries, chain check on), plus the periodic evals
@@ -111,9 +111,9 @@ data:
     p_perspective: 0.3
     perspective: 0.25
     focus_text: 0.7
-    p_shrink: 0.4
+    p_shrink: 0.25
     shrink:
-    - 0.6
+    - 0.75
     - 1.0
   enc:
     stride: 4
@@ -131,7 +131,7 @@ data:
     context: 2
 decode:
   bin_thr: 0.3
-  min_score: 0.3
+  min_score: 0.15
   min_cells: 1
   max_components: 64
   near_frac: 0.25
@@ -158,7 +158,7 @@ train:
   - data/val/synth_heldout
   - data/eval/case_p2_tneg
   - data/eval/ksp_subs  # large subtitles: the first thing a too small scale mix forgets
-  eval_limit: 427
+  eval_limit: 700
   eval_score_thr: 0.5
   eval_scales:
   - 1.0
