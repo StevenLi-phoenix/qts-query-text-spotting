@@ -33,7 +33,7 @@ from qts.data.glyphs import GlyphRenderer
 from qts.model.config import ModelConfig
 from qts.model.decode import DecodeConfig
 from qts.model.loss import LossConfig, QTSLoss
-from qts.model.qts import QTSModel, build_model
+from qts.model.qts import QTSModel, build_model, load_weights
 
 log = logging.getLogger("qts.train")
 
@@ -86,6 +86,8 @@ def _apply(obj: Any, values: dict[str, Any], path: str = "") -> None:
         else:
             if isinstance(cur, tuple) and isinstance(val, (list, tuple)):
                 val = tuple(val)
+            elif isinstance(cur, float) and isinstance(val, (int, str)) and not isinstance(val, bool):
+                val = float(val)  # YAML reads "5e-4" (no dot) as a string
             setattr(obj, key, val)
 
 
@@ -256,8 +258,15 @@ def run_eval(model: QTSModel, cfg: Config, step: int, out_dir: Path, writer: Any
 
 
 # ----------------------------------------------------------------------------- main loop
-def train(cfg: Config, resume: str | None = None, fixed: Sequence[Triple] | None = None) -> dict[str, Any]:
-    """Run training. ``fixed`` replaces the data source by a list of ready samples (tests / over-fit check)."""
+def train(
+    cfg: Config, resume: str | None = None, fixed: Sequence[Triple] | None = None, init: str | None = None
+) -> dict[str, Any]:
+    """Run training. ``fixed`` replaces the data source by a list of ready samples (tests / over-fit check).
+
+    ``resume`` continues a run (weights, EMA, optimizer, step). ``init`` only takes the weights (raw and
+    EMA) of a checkpoint and starts a new schedule at step 0 with a fresh optimizer; parameters of modules
+    the checkpoint does not have keep their identity initialisation (``qts.model.qts.load_weights``).
+    """
     tc = cfg.train
     out_dir = Path(tc.out_dir)
     setup_logging(out_dir)
@@ -283,12 +292,23 @@ def train(cfg: Config, resume: str | None = None, fixed: Sequence[Triple] | None
         resume = str(out_dir / "last.pt") if (out_dir / "last.pt").exists() else None
         if resume is None:
             log.info("--resume auto: no checkpoint in %s, starting fresh", out_dir)
+    if init and not resume:
+        ckpt = torch.load(init, map_location="cpu", weights_only=False)
+        load_weights(model, ckpt["model"], f"init {init} (model)")
+        load_weights(ema.ema, ckpt.get("ema") or ckpt["model"], f"init {init} (ema)")
+        ema.updates = int(ckpt.get("ema_updates", ckpt.get("step", 0)))  # no EMA warm-up: the average is mature
+        if ckpt.get("glyph_fingerprint") not in (None, fingerprint):
+            log.warning("glyph font stack differs from the initial checkpoint (%s -> %s)", ckpt.get("glyph_fingerprint"), fingerprint)
+        log.info("initialised weights from %s (its step %s); schedule starts at step 0", init, ckpt.get("step"))
     if resume:
         ckpt = torch.load(resume, map_location="cpu", weights_only=False)
-        model.load_state_dict(ckpt["model"])
-        ema.ema.load_state_dict(ckpt["ema"])
+        fresh = load_weights(model, ckpt["model"], f"resume {resume} (model)")
+        load_weights(ema.ema, ckpt["ema"], f"resume {resume} (ema)")
         ema.updates = ckpt.get("ema_updates", ckpt["step"])
-        opt.load_state_dict(ckpt["opt"])
+        if fresh:
+            log.warning("checkpoint lacks %d parameters of this configuration: optimizer state not restored", len(fresh))
+        else:
+            opt.load_state_dict(ckpt["opt"])
         scaler.load_state_dict(ckpt["scaler"])
         step = int(ckpt["step"])
         best = float(ckpt.get("best", -1.0))
@@ -378,11 +398,16 @@ def train(cfg: Config, resume: str | None = None, fixed: Sequence[Triple] | None
             log.info(
                 "step %d/%d lr %.2e loss %.4f | align %.3f (pos %.3f tn %.3f bg %.3f acc %.2f) aux %.3f (acc %.2f) "
                 "match %.4f dice %.3f geo %.3f (corner %.2fh edge %.2fh) | pos-prob %.2f neg-peak %.2f | gnorm %.2f "
-                "(skipped %.0f%%) scale %.1f | %.2f it/s %.0f img/s data-wait %.0f%% worker ms gen %.0f aug %.0f enc %.0f | mem %.1fG",
+                "(skipped %.0f%%) scale %.1f | hardneg %.3f (p %.2f) chain %.3f (pos-acc %.2f neg-fired %.2f theta %.3f) "
+                "on-match %.2f/%.2f near-miss-long %.0f%% peak %.2f | %.2f it/s %.0f img/s data-wait %.0f%% worker ms gen %.0f aug %.0f enc %.0f | mem %.1fG",
                 step, tc.steps, lr, avg["loss"], avg["align"], avg["align_pos"], avg["align_textnull"], avg["align_bg"],
                 avg["align_acc_pos"], avg["aux"], avg["aux_acc_char"], avg["match_focal"], avg["match_dice"], avg["geo"],
                 avg.get("geo_corner_err_h", float("nan")), avg.get("geo_edge_err_h", float("nan")), avg["match_pos_prob"],
-                avg["match_neg_peak"], avg["grad_norm"], avg["grad_skipped"] * 100, avg["align_scale"], its, its * tc.batch_size, data_frac * 100,
+                avg["match_neg_peak"], avg["grad_norm"], avg["grad_skipped"] * 100, avg["align_scale"],
+                avg.get("hardneg", 0.0), avg.get("hardneg_prob", 0.0), avg.get("chain", 0.0), avg.get("chain_acc_pos", 0.0),
+                avg.get("chain_neg_fired", 0.0), avg.get("chain_theta", 0.0), avg.get("chain_acc_match", 0.0),
+                avg.get("chain_tgt_match", 0.0), avg.get("frac_nearmiss_long", 0.0) * 100,
+                avg.get("nearmiss_long_peak", 0.0), its, its * tc.batch_size, data_frac * 100,
                 wt[0], wt[1], wt[2], mem,
             )  # fmt: skip
             if writer is not None:
@@ -420,10 +445,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=None, help="YAML file (see configs/qts_base.yaml)")
     ap.add_argument("--resume", default=None, help="checkpoint path, or 'auto' for <out_dir>/last.pt")
+    ap.add_argument("--init", default=None, help="take only the weights of this checkpoint and start a new schedule")
     ap.add_argument("overrides", nargs="*", help="section.key=value")
     a = ap.parse_args(argv)
     cfg = load_config(a.config, a.overrides)
-    train(cfg, a.resume)
+    train(cfg, a.resume, init=a.init)
     return 0
 
 

@@ -29,7 +29,7 @@ def scenes() -> list:
     return stub_synth.make_overfit_set(2, seed=3)
 
 
-def make_batch(scenes: list, num_queries: int = 12, device: str = "cpu") -> dict[str, torch.Tensor]:
+def make_batch(scenes: list, num_queries: int = 15, device: str = "cpu") -> dict[str, torch.Tensor]:
     from qts.data.dataset import DataConfig, make_collate
     from qts.data.targets import EncodeConfig, encode_sample
 

@@ -64,7 +64,7 @@ def test_train_eval_resume_and_predict(tmp_path: Path, tiny_cfg: ModelConfig) ->
     cfg.train.eval_sets = [str(root), str(tmp_path / "missing_set")]  # a missing set is skipped, not fatal
     cfg.train.eval_limit = None
     cfg.data.num_workers = 0
-    cfg.data.enc.num_queries = 12
+    cfg.data.enc.num_queries = 15
     res = train(cfg, fixed=triples)
     run = tmp_path / "run"
     assert res["step"] == 2 and (run / "last.pt").exists() and (run / "config.yaml").exists()
@@ -99,6 +99,6 @@ def test_evalset_directory_as_training_source(tmp_path: Path) -> None:
     b = next(iter(make_loader(cfg, 2, 4)))
     assert b["image"].shape == (2, 320, 320, 3) and b["qvalid"].any()
     cfg.resample_queries = False  # stored queries: the frame is used as is, without augmentation
-    cfg.enc.num_queries = 12
+    cfg.enc.num_queries = 15
     b = next(iter(make_loader(cfg, 2, 4)))
-    assert b["image"].shape == (2, 640, 640, 3) and b["qvalid"].sum() == 24 and (b["match"] == 1).any()
+    assert b["image"].shape == (2, 640, 640, 3) and b["qvalid"].sum() == 30 and (b["match"] == 1).any()

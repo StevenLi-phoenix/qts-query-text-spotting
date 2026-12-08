@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from qts.model.backbone import Backbone
+from qts.model.chain import ChainVerifier
 from qts.model.config import N_GEO, ModelConfig
 from qts.model.head import Aggregator, Aligner
 from qts.model.layers import ConvBN
@@ -37,6 +38,8 @@ class QTSModel(nn.Module):
         self.query = QueryEncoder(cfg)
         self.aligner = Aligner(cfg)
         self.aggregator = Aggregator(cfg, self.aligner.out_channels)
+        self.chain = ChainVerifier(cfg.chain_radius, cfg.chain_theta) if cfg.chain else None
+        self._warned_ink = False
         # training-only contrastive head: uncontextualised glyph embedding -> class key for P
         self.aux_key = nn.Linear(cfg.tok_dim, cfg.embed_dim)
         self.aux_null = nn.Parameter(torch.randn(cfg.embed_dim) * 0.1)
@@ -63,24 +66,61 @@ class QTSModel(nn.Module):
         return self.query.glyph(glyphs)
 
     def encode_queries(
-        self, glyph_emb: torch.Tensor, qidx: torch.Tensor, qmask: torch.Tensor
+        self, glyph_emb: torch.Tensor, qidx: torch.Tensor, qmask: torch.Tensor, glyph_blank: torch.Tensor | None = None
     ) -> dict[str, torch.Tensor]:
+        """``glyph_blank`` (U,) marks glyphs without ink (spaces); it becomes ``qink`` (B, K, L), which the
+        chain check needs to let such characters pass."""
         tok, q = self.query(glyph_emb, qidx, qmask)
-        return {"tok": tok, "q": q, "qmask": qmask}
+        enc = {"tok": tok, "q": q, "qmask": qmask}
+        if glyph_blank is not None:
+            enc["qink"] = qmask & ~glyph_blank[qidx]
+        return enc
 
     def match(self, feats: dict[str, torch.Tensor], qenc: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Returns match (B, K, h, w) logits, geo (B, K, 12, h, w) and the packed alignment (``align``)."""
+        """Returns match (B, K, h, w) logits, geo (B, K, 12, h, w) and the packed alignment (``align``);
+        with the chain check also ``chain_u`` / ``chain_m`` (B, K, 2 scales, h/2, w/2)."""
         p_hat = feats["p"]
         b, _, h, w = p_hat.shape
-        k = qenc["qmask"].shape[1]
-        align, x8 = self.aligner(p_hat, qenc["tok"], qenc["qmask"])
+        qmask = qenc["qmask"]
+        k, length = qmask.shape[1:]
+        use_chain = self.chain is not None
+        align, x8 = self.aligner(p_hat, qenc["tok"], qmask, want_att8=use_chain)
         if self.cfg.detach_align:
             x8 = x8.detach()
         if p_hat.is_cuda:
             x8 = x8.to(dtype=feats["ctx8"].dtype, memory_format=torch.channels_last)
-        out = self.aggregator(x8, feats["slim8"], feats["ctx8"], qenc["q"].reshape(b * k, -1))
+        chain_feats = chain_u = chain_m = None
+        if use_chain:
+            qink = qenc.get("qink")
+            if qink is None:
+                if not self._warned_ink:
+                    log.warning("match() called without 'qink': every query character is treated as inked "
+                                "(queries with spaces will fail the chain check)")
+                    self._warned_ink = True
+                qink = qmask
+            h8, w8 = h // 2, w // 2
+            att = align["att8"]  # (B, T, N8), packed token axis -> dense (B*K, L, h8, w8)
+            if align["identity"]:  # unpadded queries: the packed axis already is the (query, character) axis
+                dense = att
+            else:
+                dense = att.new_zeros(b, k * length, h8 * w8)
+                dense.scatter_(1, align["order"][..., None].expand(-1, -1, h8 * w8), att * align["tmask"][..., None])
+            chain_feats, chain_u, chain_m = self.chain(
+                dense.view(b * k, length, h8, w8), qink.reshape(b * k, length), qmask.sum(-1).reshape(b * k)
+            )
+            if self.cfg.chain_detach:
+                chain_feats = chain_feats.detach()
+            if p_hat.is_cuda:
+                chain_feats = chain_feats.contiguous(memory_format=torch.channels_last)
+        out = self.aggregator(x8, feats["slim8"], feats["ctx8"], qenc["q"].reshape(b * k, -1), chain_feats)
         out = out.float().view(b, k, 1 + N_GEO, h, w)
-        return {"align": align, "match": out[:, :, 0], "geo": out[:, :, 1:]}
+        res = {"align": align, "match": out[:, :, 0], "geo": out[:, :, 1:]}
+        if use_chain:
+            res["chain_u"] = chain_u.view(b, k, -1, h // 2, w // 2)
+            res["chain_m"] = chain_m.view(b, k, -1, h // 2, w // 2)
+            res["chain_theta"] = self.chain.log_theta.detach().exp()[0]
+            res["chain_radius"] = self.chain.radius
+        return res
 
     # ------------------------------------------------------------------ training forward
     def forward(
@@ -88,7 +128,8 @@ class QTSModel(nn.Module):
     ) -> dict[str, torch.Tensor]:
         feats = self.encode_image(images)
         glyph_emb = self.embed_glyphs(glyphs)
-        qenc = self.encode_queries(glyph_emb, qidx, qmask)
+        blank = glyphs.flatten(1).amax(1) == 0  # glyphs without ink (spaces, padding entries)
+        qenc = self.encode_queries(glyph_emb, qidx, qmask, blank)
         out = self.match(feats, qenc)
         out["p"] = feats["p"]
         out["glyph_emb"] = glyph_emb
@@ -105,11 +146,37 @@ class QTSModel(nn.Module):
             ),
             "aligner": self.aligner,
             "aggregator": self.aggregator,
+            "chain": self.chain if self.chain is not None else nn.Identity(),
             "aux": self.aux_key,
         }
         counts = {name: sum(p.numel() for p in m.parameters()) for name, m in groups.items()}
         counts["total"] = sum(p.numel() for p in self.parameters())
         return counts
+
+
+# parameters that did not exist in checkpoints written before the chain check; they start as an identity
+NEW_PARAM_PREFIXES = ("chain.", "aggregator.chain_")
+
+
+def load_weights(model: nn.Module, state: dict[str, torch.Tensor], what: str = "weights") -> list[str]:
+    """Load a state dict, tolerating only the parameters of modules added after the checkpoint was written.
+
+    Those modules are initialised so that the network output is unchanged, so an older checkpoint gives
+    exactly its old predictions. Any other missing or unexpected key is an error. Returns the keys that
+    kept their fresh initialisation.
+    """
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    bad_missing = [k for k in missing if not k.startswith(NEW_PARAM_PREFIXES)]
+    bad_unexpected = [k for k in unexpected if not k.startswith(NEW_PARAM_PREFIXES)]
+    if bad_missing or bad_unexpected:
+        raise RuntimeError(f"{what}: missing keys {bad_missing[:8]}, unexpected keys {bad_unexpected[:8]}")
+    if missing:
+        log.info("%s: %d parameters not in the checkpoint keep their identity initialisation (%s ...)",
+                 what, len(missing), ", ".join(missing[:3]))
+    if unexpected:
+        log.info("%s: %d checkpoint parameters have no module in this configuration and are dropped (%s ...)",
+                 what, len(unexpected), ", ".join(unexpected[:3]))
+    return list(missing)
 
 
 def build_model(cfg: ModelConfig | dict[str, Any] | None = None) -> QTSModel:

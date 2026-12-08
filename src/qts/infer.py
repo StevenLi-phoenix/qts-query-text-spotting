@@ -20,7 +20,7 @@ import argparse
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -30,11 +30,11 @@ import numpy as np
 import torch
 
 from qts.data.dataset import pad_to_multiple
-from qts.data.glyphs import GlyphRenderer, clip_query
+from qts.data.glyphs import GlyphRenderer, clip_query, has_ink
 from qts.io import detection_to_dict, read_index
 from qts.model.config import ModelConfig
 from qts.model.decode import DecodeConfig, MergeConfig, decode_batch, merge_scales
-from qts.model.qts import QTSModel, build_model
+from qts.model.qts import QTSModel, build_model, load_weights
 from qts.types import Detection
 
 log = logging.getLogger(__name__)
@@ -88,6 +88,8 @@ class Predictor:
         self.merge_cfg = merge or MergeConfig()
         self.max_len = model.cfg.max_len
         self.query_cache_size = 4096
+        self.decode_override: dict[str, DecodeConfig] = {}  # per query string (used by qts.verify for its window queries)
+        self.match_sink: Callable[[Sequence[str], np.ndarray, float, float], None] | None = None  # (texts, logits (K,h,w), sx, sy)
         self._qcache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
     @classmethod
@@ -95,7 +97,7 @@ class Predictor:
         ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
         model = build_model(ModelConfig.from_dict(ckpt["model_cfg"]))
         key = "ema" if use_ema and ckpt.get("ema") is not None else "model"
-        model.load_state_dict(ckpt[key])
+        load_weights(model, ckpt[key], f"{path} ({key})")  # older checkpoints lack the chain head: identity init
         pred = cls(model, device=device, **kw)
         fp = ckpt.get("glyph_fingerprint")
         if fp and fp != pred.renderer.fingerprint():
@@ -133,13 +135,15 @@ class Predictor:
         d = self._qcache[texts[0]][0].shape[-1]
         tok = torch.zeros(1, len(texts), length, d, device=self.device)
         qmask = torch.zeros(1, len(texts), length, dtype=torch.bool, device=self.device)
+        qink = torch.zeros(1, len(texts), length, dtype=torch.bool)  # characters with ink (chain check skips spaces)
         qs = []
         for k, t in enumerate(texts):
             tk, q = self._qcache[t]
             tok[0, k, : len(t)] = tk
             qmask[0, k, : len(t)] = True
+            qink[0, k, : len(t)] = torch.tensor([has_ink(c) for c in t])
             qs.append(q)
-        return {"tok": tok, "q": torch.stack(qs)[None], "qmask": qmask}
+        return {"tok": tok, "q": torch.stack(qs)[None], "qmask": qmask, "qink": qink.to(self.device)}
 
     # ------------------------------------------------------------------ frames
     def _backbone(self, image: np.ndarray) -> dict[str, torch.Tensor]:
@@ -149,6 +153,18 @@ class Predictor:
             x = x.contiguous(memory_format=torch.channels_last)
         with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
             return self.model.encode_image(x)
+
+    def _decode(self, texts: Sequence[str], match: np.ndarray, geo: np.ndarray) -> list[list[Detection]]:
+        """``decode_batch`` with ``decode_override`` (per query string); identical to it when nothing is overridden."""
+        if not self.decode_override or not any(t in self.decode_override for t in texts):
+            return decode_batch(match, geo, self.decode_cfg)
+        out: list[list[Detection]] = [[] for _ in texts]
+        cfgs = [self.decode_override.get(t, self.decode_cfg) for t in texts]
+        for cfg in {id(c): c for c in cfgs}.values():
+            sel = [k for k, c in enumerate(cfgs) if c is cfg]
+            for k, d in zip(sel, decode_batch(match[sel], geo[sel], cfg)):
+                out[k] = d
+        return out
 
     @torch.inference_mode()
     def infer_scales(
@@ -186,7 +202,9 @@ class Predictor:
                 match = o["match"][0].float().cpu().numpy()
                 geo = o["geo"][0].float().cpu().numpy()
                 tc = time.perf_counter()
-                dets = decode_batch(match, geo, self.decode_cfg)
+                if self.match_sink is not None:  # raw match logits of this batch (qts.verify reads its window queries from them)
+                    self.match_sink([texts[i] for i in ids], match, sx, sy)
+                dets = self._decode([texts[i] for i in ids], match, geo)
                 td = time.perf_counter()
                 tm["query_enc"] += (tb - ta) * 1e3
                 tm["query_head"] += (tc - tb) * 1e3
@@ -277,13 +295,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-score", type=float, default=DecodeConfig.min_score)
     ap.add_argument("--limit", type=int, default=None, help="only the first N images")
     ap.add_argument("--quick-eval", action="store_true", help="print the built-in quick metrics afterwards")
+    ap.add_argument("--verify", default="off", choices=["off", "chunks"], help="chunks: re-score long queries with short overlapping sub-queries (qts.verify)")
+    ap.add_argument("--verify-opts", default="", help="qts.verify.VerifyConfig overrides, e.g. 'lens=4,6;stride=2;fuse=min'")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     decode = DecodeConfig(bin_thr=a.bin_thr, min_score=a.min_score)
     torch.backends.cudnn.benchmark = True
     pred = Predictor.from_checkpoint(a.ckpt, device=a.device, use_ema=not a.no_ema, amp=not a.no_amp, decode=decode, scales=a.scales)
-    summary = run_evalset(pred, a.root, a.out, a.limit)
-    Path(str(a.out) + ".timing.json").write_text(json.dumps({"summary": summary, "decode": asdict(decode), "scales": list(pred.scales), "merge": asdict(pred.merge_cfg)}, indent=1) + "\n")
+    runner: Any = pred
+    vcfg = None
+    if a.verify == "chunks":
+        from qts.verify import ChunkVerifier, VerifyConfig
+
+        vcfg = VerifyConfig.from_opts(a.verify_opts)
+        runner = ChunkVerifier(pred, vcfg)
+        log.info("chunk verification on: %s", vcfg)
+    summary = run_evalset(runner, a.root, a.out, a.limit)
+    info = {"summary": summary, "decode": asdict(decode), "scales": list(pred.scales), "merge": asdict(pred.merge_cfg)}
+    if vcfg is not None:
+        info["verify"] = asdict(vcfg)
+    Path(str(a.out) + ".timing.json").write_text(json.dumps(info, indent=1) + "\n")
     if a.quick_eval:
         from qts.model.quickeval import quick_eval
 

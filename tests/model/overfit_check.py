@@ -7,7 +7,7 @@ Every scene has: a line and its off-by-one twin, words with spaces, repeated cha
 line, a line at an arbitrary angle (including upside-down), a perspective line with wide tracking and
 unequal end heights, a sentence wrapped over two lines; queries cover whole lines, substrings (with and
 without the differing character), a space, repeats, the rotated / perspective lines, a match across the
-line break, and off-by-one negatives.
+line break, off-by-one negatives, and a 20-40 character line queried whole and with one character changed.
 
 Pass criteria (docs/DESIGN.md, section 3 + task brief): instance F1 >= 0.95 at polygon IoU >= 0.5, no
 near-miss negative query fires, mean corner error of matched boxes <= 0.15 text heights.

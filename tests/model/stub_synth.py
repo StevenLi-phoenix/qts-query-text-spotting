@@ -399,8 +399,9 @@ def overfit_scene(rng: np.random.Generator, size: tuple[int, int] = (640, 640)) 
     sz = px(13, 20)
     add(l1, 470, size=sz, cx=w / 2, block_id=0, line_index=0, kind="subtitle")
     add(l2, 470 + sz * 1.4, size=sz, cx=w / 2, block_id=0, line_index=1, kind="subtitle")
-    # 9: filler lines
-    add(random_text(rng), 560)
+    # 9: a long line (20-40 characters) for the one-character-off checks on long queries, and a filler
+    long_text = random_text(rng, 22, 36, "zh" if rng.random() < 0.6 else "en")
+    add(long_text, 560, size=px(12, 15), cx=w / 2)
     add(random_text(rng), 605, size=px(11, 14))
     label = FrameLabel(instances=inst)
 
@@ -433,6 +434,9 @@ def overfit_scene(rng: np.random.Generator, size: tuple[int, int] = (640, 640)) 
     pos_q(persp)
     pos_q(l1[-3:] + l2[:3])  # across the line break: one box per line
     neg_q(make_negative(persp, "substitute", rng), "substitute")
+    pos_q(long_text)  # long query: found ...
+    neg_q(make_negative(long_text, "substitute", rng), "substitute")  # ... but not with one character changed
+    neg_q(make_negative(long_text, "substitute", rng), "substitute")
     return frame, label, queries
 
 

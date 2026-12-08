@@ -53,6 +53,16 @@ class ModelConfig:
     agg_heads: int = 4
     slim_dim: int = 16  # query-independent stride-4 features folded into the output head
     detach_align: bool = False  # stop match/geometry gradients from flowing into the alignment
+    # ---- explicit in-order coverage check (qts.model.chain); its head starts at zero, so weights trained
+    # without it load unchanged and give the same output until the head is trained
+    chain: bool = True
+    chain_radius: int = 3  # reach of one chain step in stride-8 cells (24 px gap between glyphs)
+    chain_dim: int = 32  # width of the correction head
+    chain_theta: float = 0.02  # initial 'complete chain' threshold on the bottleneck attention
+    # the correction head reads the chain maps as fixed evidence: its gradient does not flow back into
+    # the alignment (one bottleneck cell per line would receive the whole gradient of that line); the
+    # alignment tails are trained by the explicit, separately weighted chain loss instead
+    chain_detach: bool = True
     use_sdpa: bool = True  # False -> plain matmul/softmax attention (export-friendly, identical maths)
 
     def to_dict(self) -> dict[str, Any]:

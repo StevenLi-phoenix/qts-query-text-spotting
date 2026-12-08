@@ -10,6 +10,8 @@ Per sample (stride-4 grid of h x w cells, cell (y, x) has its centre at pixel (4
 * ``match``     (K, h, w) uint8   1 kernel of a matched span, 0 negative, 255 ignore
 * ``span_map``  (K, h, w) int8    span index for every cell inside a matched span's quadrilateral, else -1
 * ``span_quad`` (K, S, 4, 2) f32  the quadrilaterals (pixels, reading order tl, tr, br, bl)
+* ``span_full`` (K, S) bool       the span shows every inked character of the query on this one line (not
+                                  occluded, cut by the frame or wrapped): an in-order chain must exist
 
 Dense geometry targets and the dense multi-hot alignment target are expanded on the GPU from these.
 """
@@ -22,6 +24,7 @@ from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 
+from qts.data.glyphs import has_ink
 from qts.model.config import MAX_QUERY_LEN, STRIDE
 from qts.types import FrameLabel, QueryTarget, Span, TextInstance
 
@@ -236,6 +239,7 @@ def encode_sample(
     match = np.zeros((k_max, h, w), np.uint8)
     span_map = np.full((k_max, h, w), -1, np.int8)
     span_quad = np.zeros((k_max, s_max, 4, 2), np.float32)
+    span_full = np.zeros((k_max, s_max), bool)
 
     blocks: dict[int, dict[int, TextInstance]] = {}
     for inst in label.instances:
@@ -284,9 +288,14 @@ def encode_sample(
             for sp in spans[s_max:]:
                 _fill(m_raster, sp.quad, 255)
             spans = spans[:s_max]
+        inked = [has_ink(c) for c in qt.text]
         for si, sp in enumerate(spans):
             quad = np.asarray(sp.quad, np.float32)
             span_quad[k, si] = quad
+            per_char = len(sp.char_quads) == len(qt.text)
+            span_full[k, si] = sp.coverage >= 0.99 and (
+                not per_char or all(q is not None for q, ink in zip(sp.char_quads, inked) if ink)
+            )
             _fill(m_raster, quad, 255)
             _fill(s_raster, quad, si + 1)
         for sp in spans:
@@ -312,4 +321,5 @@ def encode_sample(
         "match": match,
         "span_map": span_map,
         "span_quad": span_quad,
+        "span_full": span_full,
     }

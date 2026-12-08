@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from qts.model.chain import CHAIN_CHANNELS
 from qts.model.config import N_GEO, ModelConfig
 from qts.model.layers import GlobalAttnBlock, upsample2x
 
@@ -30,7 +31,8 @@ def pack_tokens(qmask: torch.Tensor) -> dict[str, torch.Tensor]:
     """
     b, k, length = qmask.shape
     flat = qmask.reshape(b, k * length)
-    if bool(flat.all()):
+    identity = bool(flat.all())
+    if identity:
         # nothing to pack (e.g. a single unpadded query at inference / export): no sort, no gather
         order = torch.arange(k * length, device=qmask.device).expand(b, k * length)
         tmask = flat
@@ -41,7 +43,7 @@ def pack_tokens(qmask: torch.Tensor) -> dict[str, torch.Tensor]:
     seg = torch.div(order, length, rounding_mode="floor")
     pos = order - seg * length
     member = F.one_hot(seg, k).transpose(1, 2).float() * tmask[:, None, :].float()
-    return {"order": order, "tmask": tmask, "seg": seg, "pos": pos, "member": member}
+    return {"order": order, "tmask": tmask, "seg": seg, "pos": pos, "member": member, "identity": identity}
 
 
 def fold_index(h: int, w: int, device: torch.device) -> torch.Tensor:
@@ -91,9 +93,12 @@ class Aligner(nn.Module):
         return feats * qmask[..., None].float()
 
     def forward(
-        self, p_hat: torch.Tensor, tok: torch.Tensor, qmask: torch.Tensor
+        self, p_hat: torch.Tensor, tok: torch.Tensor, qmask: torch.Tensor, want_att8: bool = False
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """p_hat (B, D, H, W) unit-norm; tok (B, K, L, d); qmask (B, K, L).
+
+        ``want_att8`` adds ``att8`` (B, T, H/2 * W/2) to the returned packing: the attention of every query
+        character, max over the 2x2 stride-4 cells of each stride-8 cell (input of the chain check).
 
         Returns the packed alignment (``logits`` (B, T, HW) and ``null`` (B, HW) on the folded pixel axis,
         see ``fold_index``, plus the packing) and the fused per-query map already folded to stride 8:
@@ -127,8 +132,14 @@ class Aligner(nn.Module):
             num = torch.bmm(mix, e).view(b, k, c, n)
             inv = 1.0 / (num[:, :, c - 1] + torch.exp(null)[:, None, :])  # 1 / (sum_i e_i + e_null)
             x = num * inv[:, :, None, :]
+            att8 = None
+            if want_att8:
+                inv_tok = torch.bmm(member.transpose(1, 2), inv)  # (B, T, N): 1 / denominator of the token's query
+                att8 = (e * inv_tok).view(b, t, 4, h8 * w8).amax(2)
         x8 = x.view(b * k, c, 4, h8, w8).reshape(b * k, c * 4, h8, w8)
         pack = dict(pack, logits=logits, null=null)
+        if att8 is not None:
+            pack["att8"] = att8
         return pack, x8
 
 
@@ -203,6 +214,14 @@ class Aggregator(nn.Module):
         self.post8 = _Sep(cfg.a8, 5)
         self.skip8 = nn.Conv2d(cin, cfg.a8, 1)
         self.out = nn.Conv2d(cfg.a8, (1 + N_GEO) * 4, 1)
+        self.use_chain = cfg.chain
+        if cfg.chain:
+            # correction of the match logit from the explicit chain evidence; the last layer starts at zero
+            self.chain_in = nn.Conv2d(CHAIN_CHANNELS, cfg.chain_dim, 3, 1, 1)
+            self.chain_feat = nn.Conv2d(cfg.a8, cfg.chain_dim, 1)
+            self.chain_out = nn.Conv2d(cfg.chain_dim, 4, 1)
+            nn.init.zeros_(self.chain_out.weight)
+            nn.init.zeros_(self.chain_out.bias)
         nn.init.normal_(self.out.weight, std=0.01)
         nn.init.zeros_(self.out.bias)
         with torch.no_grad():
@@ -211,8 +230,11 @@ class Aggregator(nn.Module):
             nn.init.zeros_(fc.weight)
             nn.init.zeros_(fc.bias)
 
-    def forward(self, x8in: torch.Tensor, slim8: torch.Tensor, ctx8: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
-        """x8in (BK, C, H8, W8); slim8, ctx8 (B, a8, H8, W8); q (BK, d) -> (BK, 13, 2*H8, 2*W8)."""
+    def forward(
+        self, x8in: torch.Tensor, slim8: torch.Tensor, ctx8: torch.Tensor, q: torch.Tensor, chain: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """x8in (BK, C, H8, W8); slim8, ctx8 (B, a8, H8, W8); q (BK, d); chain (BK, 8, H8, W8) or None
+        -> (BK, 13, 2*H8, 2*W8)."""
         x8 = F.relu_(_add_shared(self.in8(x8in), ctx8, self.qb8(q)))
         x8 = self.down8(x8)
         x16 = self.in16(F.pixel_unshuffle(x8, 2))
@@ -225,4 +247,8 @@ class Aggregator(nn.Module):
         x16 = self.post16(x16)
         y8 = self.post8(x8 + upsample2x(self.up8(x16)))
         y8 = F.relu_(_add_shared(y8 + self.skip8(x8in), slim8))
-        return F.pixel_shuffle(self.out(y8), 2)
+        out = self.out(y8)
+        if self.use_chain and chain is not None:
+            hid = F.relu(self.chain_in(chain.to(y8.dtype)) + self.chain_feat(y8))
+            out = torch.cat([out[:, :4] + self.chain_out(hid), out[:, 4:]], 1)  # channels 0..3 = match sub-cells
+        return F.pixel_shuffle(out, 2)

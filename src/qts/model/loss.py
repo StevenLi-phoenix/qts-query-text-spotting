@@ -10,6 +10,15 @@ Terms (each is normalised so that it is O(1) at initialisation and stays compara
              padding queries are masked before any reduction, so they receive exactly zero gradient.
 * ``geo``    signed-log regression of the 12 geometry channels on cells inside matched spans, weighted so
              that the loss is (to first order) the error in units of the local text height.
+* ``hardneg`` plain BCE on negative cells that sit on characters of the query (lines that share characters
+             with it without matching). The focal term multiplies a false positive at p = 0.3 by p^2 and
+             barely moves it; these are exactly the near-miss lines that must go to zero.
+* ``chain``  BCE on the chain logit (``qts.model.chain``) against the same chain recursion run on the
+             ground-truth alignment: the logit must be positive exactly where the labelled characters form
+             a complete in-order chain. It trains the tails of the alignment (weakest character of a true
+             line up, residual attention at a wrong glyph down) and never contradicts the alignment loss
+             (a line that contains every query character in order, with an extra glyph in between, has a
+             chain; rejecting it stays the job of the learned head).
 """
 
 from __future__ import annotations
@@ -20,6 +29,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from qts.model.chain import chain_stack
 from qts.model.config import N_GEO, STRIDE
 from qts.model.head import fold_index
 
@@ -41,6 +51,12 @@ class LossConfig:
     w_match: float = 5.0
     w_dice: float = 1.0
     w_geo: float = 1.0
+    # 0 by default: at 3.0 a 5k-step fine-tune cut near-miss firing on long strings further (25-64 chars:
+    # 45 % -> 39 %) but lowered the scores of real blurry positives below the default 0.3 threshold
+    w_hardneg: float = 0.0
+    # small on purpose: the gradient of a whole line lands on its one bottleneck cell; at 1.0 the alignment
+    # accuracy fell within a few hundred steps
+    w_chain: float = 0.1
     align_pixels: int = 4096  # sampled cells per image for the alignment loss
     aux_char_pixels: int = 640  # per image, taken from the sampled cells
     aux_bg_pixels: int = 128
@@ -121,6 +137,7 @@ class QTSLoss(nn.Module):
             ok = tt >= 0
             table[rows[ok, 0], tt[ok], rows[ok, 2] + 1] = True
         tgt = table.gather(2, (cm.clamp(min=-1) + 1)[:, None, :].expand(b, t, ns)).float()
+        out["_align_table"] = table  # (B, T, Nc + 1) multi-hot targets on the packed token axis
         with torch.autocast(logits.device.type, enabled=False):
             e = torch.exp(lg)
             log_den = torch.log(torch.bmm(member, e) + torch.exp(nl)[:, None, :])  # (B, K, ns)
@@ -177,7 +194,7 @@ class QTSLoss(nn.Module):
     # ------------------------------------------------------------------ match + geometry
     def _match_geo(
         self, out: dict, batch: dict[str, torch.Tensor]
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         cfg = self.cfg
         logit = out["match"].float()  # (B, K, h, w)
         b, k = logit.shape[:2]
@@ -209,6 +226,66 @@ class QTSLoss(nn.Module):
         dice = 1.0 - (2.0 * inter + 1.0) / (pv.sum((2, 3)) + pos.sum((2, 3)) + 1.0)
         l_dice = (dice * batch["qvalid"]).sum() / batch["qvalid"].sum().clamp(min=1)
 
+        # ---- hard negatives: negative cells on (or next to) characters that align to the query ---------
+        rows = batch["align"]
+        nc = batch["char_glyph"].shape[1]
+        on_query = torch.zeros(b, k, nc + 1, dtype=torch.bool, device=logit.device)
+        if rows.numel():
+            on_query[rows[:, 0], rows[:, 1], rows[:, 2] + 1] = True
+        cm1 = (batch["char_map"].long().clamp(min=-1) + 1).flatten(1)  # 0 = background / ignore
+        qchar = on_query.gather(2, cm1[:, None, :].expand(b, k, cm1.shape[1])).view(b, k, *logit.shape[2:])
+        qchar = F.max_pool2d(qchar.float(), 3, 1, 1) > 0
+        hardneg = qchar & neg
+        l_hard = (ce * hardneg).sum() / norm
+
+        # ---- chain logit (stride 8) ---------------------------------------------------------------
+        l_chain = logit.sum() * 0.0
+        chain_logs: dict[str, torch.Tensor] = {}
+        if "chain_u" in out:
+            u = out["chain_u"].float()
+            h4, w4 = logit.shape[2:]
+            h8, w8 = h4 // 2, w4 // 2
+            with torch.no_grad():
+                # the chain recursion on the labelled alignment gives the target of the chain logit
+                al = out["align"]
+                table = out["_align_table"]
+                t = table.shape[1]
+                gt4 = table.gather(2, cm1[:, None, :].expand(b, t, cm1.shape[1]))  # (B, T, N) plain cell axis
+                gt8 = gt4.view(b, t, h8, 2, w8, 2).amax((3, 5)).flatten(2)
+                length = batch["qmask"].shape[2]
+                dense = torch.zeros(b, k * length, h8 * w8, dtype=torch.bool, device=logit.device)
+                dense.scatter_(1, al["order"][..., None].expand(-1, -1, h8 * w8), gt8 & al["tmask"][..., None])
+                qink = (batch["qmask"] & ~batch["glyph_blank"][batch["qidx"]]).reshape(b * k, length)
+                m_gt = chain_stack(
+                    dense.view(b * k, length, h8, w8).to(u.dtype), qink, batch["qmask"].sum(-1).reshape(b * k), out["chain_radius"]
+                )[:, :, 0]  # (BK, scales, h8, w8)
+                qv4 = batch["qvalid"][:, :, None, None, None]
+                pos8 = (m_gt > 0).view(b, k, -1, h8, w8) & qv4
+                unknown = (tgt == 255) & (span_map < 0)  # unlabelled regions and ambiguous occurrences
+                ign8 = (F.max_pool2d(unknown.float(), 2, 2) > 0)[:, :, None] & ~pos8
+                neg8 = qv4 & ~pos8 & ~ign8
+            bce = F.binary_cross_entropy_with_logits(u, pos8.float(), reduction="none")
+            n_pos8 = pos8.sum()
+            c_pos = (bce * pos8).sum() / n_pos8.clamp(min=1)
+            hard8 = ((bce.detach() > cfg.hard_thr) & neg8).sum()
+            c_neg = (bce * neg8).sum() / torch.maximum(hard8, n_pos8 // 2).clamp(min=64).float()
+            l_chain = c_pos + c_neg  # both scales pooled: each has its own target
+            with torch.no_grad():
+                qv = batch["qvalid"]
+                has8 = pos8[:, :, 0].flatten(2).any(-1)
+                fired = ((u > 0) & neg8)[:, :, 0].flatten(2).any(-1)
+                on_match = F.max_pool2d(pos.float(), 2, 2) > 0  # kernels of the matched spans at stride 8
+                either = (u > 0).any(2)
+                chain_logs = {
+                    "chain_acc_match": (either & on_match).sum() / on_match.sum().clamp(min=1),
+                    "chain_tgt_match": (pos8.any(2) & on_match).sum() / on_match.sum().clamp(min=1),
+                    "chain_pos": c_pos,
+                    "chain_neg": c_neg,
+                    "chain_acc_pos": ((u > 0) & pos8).sum() / n_pos8.clamp(min=1),
+                    "chain_neg_fired": (fired & qv & ~has8).sum() / (qv & ~has8).sum().clamp(min=1),
+                    "chain_theta": out["chain_theta"] if "chain_theta" in out else u.new_zeros(()),
+                }
+
         # ---- geometry on every cell inside a matched span -----------------------------------------
         logs: dict[str, torch.Tensor] = {}
         if sid.numel() > 0:
@@ -237,24 +314,34 @@ class QTSLoss(nn.Module):
             qv = batch["qvalid"]
             has = pos.flatten(2).any(-1)
             peak = (prob * valid).flatten(2).amax(-1)
+            logs.update(chain_logs)
+            near = (batch["qneg"] >= 1) & (batch["qneg"] <= 5) & qv
+            qlen = batch["qmask"].sum(-1)
             logs.update(
+                hardneg_prob=(prob * hardneg).sum() / hardneg.sum().clamp(min=1),
+                hardneg_cells=hardneg.sum().float(),
+                frac_nearmiss=near.sum() / qv.sum().clamp(min=1),
+                frac_nearmiss_long=(near & (qlen >= 12)).sum() / qv.sum().clamp(min=1),
+                nearmiss_long_peak=(peak * (near & (qlen >= 12))).sum() / (near & (qlen >= 12)).sum().clamp(min=1),
                 match_pos_prob=(prob * pos).sum() / pos.sum().clamp(min=1),
                 match_neg_peak=(peak * (qv & ~has)).sum() / (qv & ~has).sum().clamp(min=1),
                 match_pos_peak=(peak * (qv & has)).sum() / (qv & has).sum().clamp(min=1),
                 match_n_pos=pos.sum().float(),
                 frac_pos_queries=(qv & has).sum() / qv.sum().clamp(min=1),
             )
-        return l_focal, l_dice, l_geo, logs
+        return l_focal, l_dice, l_geo, l_hard, l_chain, logs
 
     def forward(self, out: dict, batch: dict[str, torch.Tensor], model: nn.Module) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         cfg = self.cfg
         l_align, l_aux, logs = self._align_aux(out, batch, model)
-        l_focal, l_dice, l_geo, logs2 = self._match_geo(out, batch)
+        l_focal, l_dice, l_geo, l_hard, l_chain, logs2 = self._match_geo(out, batch)
         total = (
             cfg.w_align * l_align + cfg.w_aux * l_aux + cfg.w_match * l_focal + cfg.w_dice * l_dice + cfg.w_geo * l_geo
-        )
+            + cfg.w_hardneg * l_hard + cfg.w_chain * l_chain
+        )  # fmt: skip
         logs.update(logs2)
-        logs.update(loss=total, align=l_align, aux=l_aux, match_focal=l_focal, match_dice=l_dice, geo=l_geo)
+        logs.update(loss=total, align=l_align, aux=l_aux, match_focal=l_focal, match_dice=l_dice, geo=l_geo,
+                    hardneg=l_hard, chain=l_chain)  # fmt: skip
         return total, {name: v.detach() for name, v in logs.items()}
 
 

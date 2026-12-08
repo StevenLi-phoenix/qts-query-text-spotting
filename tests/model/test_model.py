@@ -107,7 +107,7 @@ def test_losses_are_finite_balanced_and_decrease(tiny_cfg: ModelConfig, scenes: 
 @pytest.mark.unit
 def test_ignore_cells_and_padding_queries_get_no_gradient(tiny: QTSModel, scenes: list) -> None:
     torch.manual_seed(0)
-    batch = make_batch(scenes, num_queries=14)  # 12 real queries + 2 padding slots per image
+    batch = make_batch(scenes, num_queries=17)  # 15 real queries + 2 padding slots per image
     assert (~batch["qvalid"]).sum() == 4
     out = _forward(tiny, batch)
     for key in ("match", "geo"):

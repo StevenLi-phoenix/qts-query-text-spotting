@@ -1,0 +1,145 @@
+# QTS stage 1, second leg: the explicit in-order chain check (qts.model.chain) and the chain loss,
+# continued from the weights of runs/qts_s1 (step 96000) with a new schedule from step 0:
+#
+#   python -m qts.train --config configs/qts_verify.yaml --init runs/qts_s1/step_0096000.pt
+#   python -m qts.train --config configs/qts_verify.yaml --resume auto        # after an interruption
+#
+# --init takes only the weights (raw + EMA); the chain head starts at zero, so step 0 reproduces the old
+# output exactly. The data seed differs from the first leg so that the sample stream is new.
+# 280k steps is about 20 h at 3.9 it/s (the chain check costs ~20 % of the step).
+model:
+  c2: 32
+  c4: 96
+  c8: 128
+  c16: 256
+  n4: 2
+  n8: 3
+  n16: 3
+  f4: 128
+  f8: 128
+  nf4: 2
+  nf8: 1
+  embed_dim: 128
+  value_dim: 32
+  scale_init: 16.0
+  scale_max: 32.0
+  null_bias_init: 5.0
+  max_len: 64
+  tok_dim: 192
+  tok_layers: 2
+  tok_heads: 4
+  glyph_widths:
+  - 32
+  - 64
+  - 128
+  a8: 96
+  a16: 192
+  na8: 1
+  agg_attn_layers: 2
+  agg_attn_fold: 2
+  agg_attn_dim: 256
+  agg_heads: 4
+  slim_dim: 16
+  detach_align: false
+  chain: true
+  chain_radius: 3
+  chain_dim: 32
+  chain_theta: 0.02
+  chain_detach: true
+  use_sdpa: true
+loss:
+  w_align: 1.0
+  w_aux: 0.5
+  w_match: 5.0
+  w_dice: 1.0
+  w_geo: 1.0
+  w_hardneg: 0.0
+  w_chain: 0.1
+  align_pixels: 4096
+  aux_char_pixels: 640
+  aux_bg_pixels: 128
+  align_w_pos: 1.0
+  align_w_textnull: 0.5
+  align_w_bg: 0.5
+  hard_thr: 0.2
+  hard_min_frac: 0.05
+  focal_alpha: 0.25
+  focal_gamma: 2.0
+  geo_beta: 0.1
+  geo_band_weight: 0.5
+  geo_near: 3.0
+data:
+  source: synth
+  generator: qts.synth:SynthGenerator
+  query_sampler: qts.synth:sample_queries
+  generator_cfg: null
+  split: train
+  root: ''
+  resample_queries: true
+  frames_per_clip: 1
+  seed: 2
+  num_workers: 20
+  prefetch_factor: 4
+  max_glyphs: 1536
+  extra_glyphs: 192
+  glyph_bucket: 256
+  aug:
+    crop:
+    - 640
+    - 640
+    p_warp: 0.3
+    p_any_angle: 0.35
+    small_angle: 15.0
+    scale:
+    - 0.7
+    - 1.4
+    p_perspective: 0.3
+    perspective: 0.25
+    focus_text: 0.7
+  enc:
+    stride: 4
+    max_len: 64
+    num_queries: 6
+    max_spans: 32
+    max_chars: 4096
+    vis_min: 0.3
+    char_shrink: 0.8
+    kernel_half: 0.25
+    kernel_min_px: 3.0
+    kernel_half_max: 0.42
+    end_shrink_h: 0.3
+    end_shrink_w: 0.2
+    context: 2
+decode:
+  bin_thr: 0.3
+  min_score: 0.3
+  min_cells: 1
+  max_components: 64
+  near_frac: 0.25
+  line_fit_min_cells: 6
+  line_fit_min_aspect: 2.5
+train:
+  out_dir: runs/qts_s2
+  batch_size: 16
+  steps: 280000
+  lr: 0.0005
+  weight_decay: 0.05
+  warmup_steps: 1000
+  lr_final_frac: 0.02
+  grad_clip: 5.0
+  amp: true
+  channels_last: true
+  ema_decay: 0.9995
+  ema_warmup: 2000
+  log_every: 50
+  ckpt_every: 2000
+  keep_ckpts: 3
+  eval_every: 5000
+  eval_sets:
+  - data/val/synth_heldout
+  - data/eval/case_p2_tneg
+  eval_limit: 427
+  eval_score_thr: 0.5
+  seed: 0
+  device: cuda
+  max_bad_steps: 20

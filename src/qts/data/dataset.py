@@ -232,6 +232,7 @@ class _Collator:
             "match": torch.from_numpy(np.stack([s["match"] for s in samples])),
             "span_map": torch.from_numpy(np.stack([s["span_map"] for s in samples])),
             "span_quad": torch.from_numpy(np.stack([s["span_quad"] for s in samples])),
+            "span_full": torch.from_numpy(np.stack([s["span_full"] for s in samples])),
             "timing": torch.from_numpy(np.stack([s["timing"] for s in samples]).mean(0)),
         }
         return batch
