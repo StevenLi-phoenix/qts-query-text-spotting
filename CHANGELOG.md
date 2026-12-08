@@ -15,6 +15,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 - Case-video labelling toolkit (`tools/label/`) and subtitle-tracking eval tooling (`tools/label_sub/`); converters for LSVT, ICDAR2015 and HierText.
 - Streaming video inference (`qts.video`), tracking with gap filling and smoothing (`qts.track`), polygon masking and homography text replacement (`qts.apply`).
 - Single-graph CoreML export (`qts.model.export`) and Mac benchmark kit (`tools/bench_mac/`).
+- `qts.video --input-size auto|native|WxH`: sources larger than the network input (default 1280x720) are shrunk before inference, quads are written in source pixels, resize is timed separately; tracker margin scales with frame height.
 - Offline-only inference options: multi-scale (`--scales`) and chunk verification (`--verify chunks`).
 
 ### Changed
