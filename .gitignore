@@ -1,8 +1,8 @@
 .venv/
 __pycache__/
 *.pyc
-data/
-runs/
+/data/
+/runs/
 *.pt
 *.onnx
 *.mlpackage
@@ -10,6 +10,6 @@ runs/
 *.bak.*
 .pytest_cache/
 .ruff_cache/
-assets/
-logs/
+/assets/
+/logs/
 .venv-ocr/

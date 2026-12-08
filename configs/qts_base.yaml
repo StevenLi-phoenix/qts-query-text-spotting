@@ -1,0 +1,74 @@
+# QTS stage 1 (single frames). Every key is optional; defaults live in the dataclasses
+# (qts.model.config.ModelConfig, qts.model.loss.LossConfig, qts.data.dataset.DataConfig,
+#  qts.data.augment.AugConfig, qts.data.targets.EncodeConfig, qts.model.decode.DecodeConfig,
+#  qts.train.TrainConfig). Override on the command line with section.key=value.
+#
+#   python -m qts.train --config configs/qts_base.yaml
+#   python -m qts.train --config configs/qts_base.yaml --resume auto
+
+model:
+  c2: 32
+  c4: 96
+  c8: 128
+  c16: 256
+  f4: 128
+  f8: 128
+  embed_dim: 128
+  max_len: 64
+  agg_attn_layers: 2
+  agg_attn_fold: 2        # global attention on stride-32 tokens; 1 = stride 16 (4x the attention cost)
+
+loss:
+  w_align: 1.0
+  w_aux: 0.5
+  w_match: 5.0
+  w_dice: 1.0
+  w_geo: 1.0
+  align_pixels: 4096
+
+data:
+  source: synth
+  generator: "qts.synth:SynthGenerator"
+  query_sampler: "qts.synth:sample_queries"
+  split: train
+  frames_per_clip: 1      # >1: every frame of a generated clip becomes a sample (cheaper per sample, correlated batches)
+  seed: 0
+  num_workers: 20
+  prefetch_factor: 4
+  max_glyphs: 1536
+  extra_glyphs: 192
+  aug:
+    crop: [640, 640]
+    p_warp: 0.3           # share of samples that get rotation / scale (/ perspective) instead of a plain crop
+    p_any_angle: 0.35     # of those: any angle in [-180, 180)
+    small_angle: 15.0
+    scale: [0.7, 1.4]
+    p_perspective: 0.3
+    perspective: 0.25
+    focus_text: 0.7
+  enc:
+    num_queries: 6
+    max_len: 64
+
+decode:
+  bin_thr: 0.3
+  min_score: 0.3
+
+train:
+  out_dir: runs/qts_base
+  batch_size: 16
+  steps: 300000           # ~17-21 h at 4-5 it/s (the data pipeline, not the GPU, is the likely limit)
+  lr: 1.0e-3
+  weight_decay: 0.05
+  warmup_steps: 2000
+  lr_final_frac: 0.02
+  grad_clip: 5.0
+  amp: true
+  ema_decay: 0.9995
+  log_every: 50
+  ckpt_every: 2000
+  keep_ckpts: 3
+  eval_every: 5000
+  eval_sets: []           # eval-set directories (index.jsonl + frames/), e.g. [data/eval/synth_val, data/eval/case_p2]
+  eval_limit: 200         # images per eval set at each evaluation; null = all (then qts.eval scores the full set)
+  seed: 0
