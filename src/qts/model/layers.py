@@ -14,12 +14,19 @@ def upsample2x(x: torch.Tensor) -> torch.Tensor:
 
     ``F.interpolate`` is promoted to float32 under autocast, which silently turns everything downstream
     of an FPN merge into float32 (twice the memory, extra casts); expand + reshape does not.
+    Width and height are doubled one after the other so that no tensor has more than five dimensions
+    (the limit of Core ML).
     """
+    if torch.jit.is_tracing():  # export (no autocast there): one native nearest-neighbour op, same values
+        return F.interpolate(x, scale_factor=2.0, mode="nearest")
     n, c, h, w = x.shape
     if x.is_contiguous(memory_format=torch.channels_last) and not x.is_contiguous():
-        y = x.permute(0, 2, 3, 1)[:, :, None, :, None, :].expand(n, h, 2, w, 2, c)
-        return y.reshape(n, 2 * h, 2 * w, c).permute(0, 3, 1, 2)
-    return x[:, :, :, None, :, None].expand(n, c, h, 2, w, 2).reshape(n, c, 2 * h, 2 * w)
+        y = x.permute(0, 2, 3, 1)  # (n, h, w, c) view of the channels-last storage
+        y = y[:, :, :, None, :].expand(n, h, w, 2, c).reshape(n, h, 2 * w, c)
+        y = y[:, :, None, :, :].expand(n, h, 2, 2 * w, c).reshape(n, 2 * h, 2 * w, c)
+        return y.permute(0, 3, 1, 2)
+    y = x[:, :, :, :, None].expand(n, c, h, w, 2).reshape(n, c, h, 2 * w)
+    return y[:, :, :, None, :].expand(n, c, h, 2, 2 * w).reshape(n, c, 2 * h, 2 * w)
 
 
 class ConvBN(nn.Module):

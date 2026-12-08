@@ -1,0 +1,70 @@
+# QTS student "S30": the single-stage network slimmed to about 30 GFLOPs per frame (1280x736, one query;
+# teacher: 83.4), trained by distillation from the stage-1 teacher (qts.model.distill).
+#
+#   python -m qts.train --config configs/qts_student.yaml                    # start
+#   python -m qts.train --config configs/qts_student.yaml --resume auto      # after an interruption
+#
+# The teacher checkpoint is read from train.teacher; the student starts its query side (glyph CNN, query
+# transformer, aligner, aggregator) from the teacher's weights and learns a new, thinner backbone that has
+# to deliver the teacher's per-cell glyph embedding. The checkpoint stores the student's own structure, so
+# qts.infer / qts.video load it without the teacher.
+#
+# Family (tests/model/flops.py prints the numbers):
+#   S30 (this file)  backbone 24.6 + query head 5.7 = 30.2 GFLOPs, 3.25 M parameters
+#   S45              c2=24 c4=72 c8=112 c16=192 n16=2 f4=88 f8=96 -> 40.0 + 5.7 = 45.7 GFLOPs, 3.83 M:
+#     python -m qts.train --config configs/qts_student.yaml model.c2=24 model.c4=72 model.c8=112 \
+#         model.c16=192 model.n16=2 model.f4=88 model.f8=96 train.out_dir=runs/qts_student_s45
+model:
+  c2: 16
+  c4: 56
+  c8: 96
+  c16: 144
+  n4: 2
+  n8: 2
+  n16: 1
+  f4: 72
+  f8: 72
+  nf4: 2
+  nf8: 1
+  # query side: widths of the teacher (inherited); one global-attention layer instead of two
+  a8: 96
+  a16: 192
+  agg_attn_layers: 1
+  agg_attn_dim: 256
+  # no in-order chain check: it is a loop over the query characters (up to 2 x 64 small sequential ops in a
+  # static graph) for a gain of 3-5 points on long near-miss strings; set true to keep it (S45)
+  chain: false
+loss:
+  w_hardneg: 0.0
+data:
+  seed: 3
+  num_workers: 22
+  aug:
+    scale: [0.6, 1.4]  # teacher: 0.7 .. 1.4; more small text for the thinner stride-4 path
+train:
+  out_dir: runs/qts_student
+  batch_size: 16
+  steps: 300000
+  lr: 1.0e-3
+  warmup_steps: 1000
+  lr_final_frac: 0.02
+  ema_decay: 0.9995
+  ema_warmup: 2000
+  ckpt_every: 2000
+  keep_ckpts: 3
+  eval_every: 10000
+  eval_sets:
+  - data/val/synth_heldout
+  - data/eval/case_p2_tneg
+  eval_limit: 427
+  teacher: runs/qts_s2/step_0004000.pt
+  teacher_inherit: true
+  inherit_lr_mult: 0.3
+  inherit_freeze_steps: 1000
+distill:
+  w_p: 10.0
+  p_text_weight: 2.0
+  w_feat: 1.0
+  w_align: 1.0
+  w_match: 5.0
+  w_geo: 1.0

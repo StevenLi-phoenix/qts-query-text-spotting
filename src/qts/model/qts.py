@@ -55,7 +55,9 @@ class QTSModel(nn.Module):
         x = (images - 0.45) * 4.0
         f4, f8, f16 = self.backbone(x)
         p = self.embed(f4)
-        # unit-normalise with the norm taken in float32 (half-precision eps would underflow)
+        # unit-normalise: first bring the largest component of every cell to 1 (so that the sum of squares can
+        # neither overflow nor underflow in half precision), then divide by the norm taken in float32
+        p = p / p.abs().amax(1, keepdim=True).clamp_min(1e-4)
         norm = torch.linalg.vector_norm(p, dim=1, keepdim=True, dtype=torch.float32).clamp_min(1e-4)
         p_hat = p / norm.to(p.dtype)
         slim8 = self.slim8(F.pixel_unshuffle(self.slim4(f4), 2))
@@ -132,6 +134,8 @@ class QTSModel(nn.Module):
         qenc = self.encode_queries(glyph_emb, qidx, qmask, blank)
         out = self.match(feats, qenc)
         out["p"] = feats["p"]
+        out["slim8"] = feats["slim8"]
+        out["ctx8"] = feats["ctx8"]
         out["glyph_emb"] = glyph_emb
         return out
 
@@ -177,6 +181,32 @@ def load_weights(model: nn.Module, state: dict[str, torch.Tensor], what: str = "
         log.info("%s: %d checkpoint parameters have no module in this configuration and are dropped (%s ...)",
                  what, len(unexpected), ", ".join(unexpected[:3]))
     return list(missing)
+
+
+# modules a slimmed student can take over from its teacher: everything on the query side keeps its widths
+# (the query encoder runs once per query string, not per frame), and so does the aggregator when a8 / a16 /
+# agg_attn_dim are unchanged. The student's backbone then has to deliver the teacher's P, slim8 and ctx8.
+INHERIT_PREFIXES = ("query.", "aligner.", "aux_key.", "aux_null", "aggregator.", "chain.")
+# ... except the alignment temperature: the teacher's (about 30) fits a converged embedding; a new backbone
+# starts with a noisy P, for which that temperature turns the alignment loss into noise. The student starts
+# from the configured ``scale_init`` and learns its own.
+NOT_INHERITED = ("aligner.log_scale",)
+
+
+def inherit_weights(model: nn.Module, state: dict[str, torch.Tensor], what: str = "teacher") -> list[str]:
+    """Copy every tensor of ``INHERIT_PREFIXES`` whose name and shape agree; returns the copied names."""
+    own = model.state_dict()
+    take = {k: v for k, v in state.items()
+            if k.startswith(INHERIT_PREFIXES) and k not in NOT_INHERITED and k in own and own[k].shape == v.shape}  # fmt: skip
+    model.load_state_dict(take, strict=False)
+    groups: dict[str, list[int]] = {}
+    for k in own:
+        if k.startswith(INHERIT_PREFIXES):
+            g = groups.setdefault(k.split(".")[0], [0, 0])
+            g[0] += k in take
+            g[1] += 1
+    log.info("inherited from %s: %s", what, ", ".join(f"{k} {a}/{b} tensors" for k, (a, b) in groups.items()))
+    return sorted(take)
 
 
 def build_model(cfg: ModelConfig | dict[str, Any] | None = None) -> QTSModel:

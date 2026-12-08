@@ -29,6 +29,11 @@ class AugConfig:
     p_perspective: float = 0.3  # among warps: add a random perspective (corner jitter)
     perspective: float = 0.25  # max corner displacement as a fraction of the view size
     focus_text: float = 0.7  # probability that the view is centred near a random text instance
+    # upright, perspective-free down-scale with area resampling (the resize ``qts.infer`` applies for an input
+    # scale below 1): what a frame looks like at a reduced working resolution, e.g. 1280x720 -> 960x540 is
+    # 0.75 (16 px text becomes 12 px). Drawn before the other choices; 0 = off.
+    p_shrink: float = 0.0
+    shrink: tuple[float, float] = (0.6, 0.85)
 
 
 def transform_quads(quads: np.ndarray, m: np.ndarray) -> np.ndarray:
@@ -132,7 +137,8 @@ def random_view(
         centre = centre + rng.uniform(-0.35, 0.35, 2) * np.array([cw, ch])
     else:
         centre = rng.uniform(0, 1, 2) * np.array([iw, ih])
-    if rng.random() >= cfg.p_warp:
+    shrink = cfg.p_shrink > 0 and rng.random() < cfg.p_shrink  # (no draw when off: the sample stream is unchanged)
+    if not shrink and rng.random() >= cfg.p_warp:
         # plain crop: keep the view inside the frame when the frame is large enough
         x0 = round(centre[0] - cw / 2)
         y0 = round(centre[1] - ch / 2)
@@ -140,6 +146,18 @@ def random_view(
         y0 = min(max(y0, 0), max(ih - ch, 0))
         m = np.array([[1, 0, -x0], [0, 1, -y0], [0, 0, 1]], np.float64)
         view, lab = apply_view(image, label, m, (ch, cw))
+        return view, lab, info
+    if shrink:
+        scale = float(np.exp(rng.uniform(np.log(cfg.shrink[0]), np.log(cfg.shrink[1]))))
+        small = cv2.resize(image, (max(round(iw * scale), 1), max(round(ih * scale), 1)), interpolation=cv2.INTER_AREA)
+        sh, sw = small.shape[:2]
+        sx, sy = sw / iw, sh / ih
+        x0 = min(max(round(centre[0] * sx - cw / 2), 0), max(sw - cw, 0))
+        y0 = min(max(round(centre[1] * sy - ch / 2), 0), max(sh - ch, 0))
+        shift = np.array([[1, 0, -x0], [0, 1, -y0], [0, 0, 1]], np.float64)
+        _, lab = apply_view(image[:1, :1], label, shift @ np.diag([sx, sy, 1.0]), (ch, cw), rng)  # the label only
+        view, _ = apply_view(small, FrameLabel(instances=[], ignore=[]), shift, (ch, cw))  # lossless paste
+        info.update(warp=1.0, scale=scale, shrink=1.0)
         return view, lab, info
     angle = rng.uniform(-180, 180) if rng.random() < cfg.p_any_angle else rng.uniform(-cfg.small_angle, cfg.small_angle)
     scale = float(np.exp(rng.uniform(np.log(cfg.scale[0]), np.log(cfg.scale[1]))))

@@ -201,6 +201,39 @@ def test_random_view_covers_any_angle_and_perspective() -> None:
 
 
 @pytest.mark.unit
+def test_shrink_view_is_an_upright_downscale_and_off_by_default() -> None:
+    frame, label, _ = stub_synth.overfit_scene(np.random.default_rng(1))
+    base = AugConfig(crop=(320, 320))
+    # off by default: the sample stream is exactly the one without the option
+    a = random_view(frame, label, np.random.default_rng(7), base)
+    b = random_view(frame, label, np.random.default_rng(7), AugConfig(crop=(320, 320), p_shrink=0.0, shrink=(0.5, 0.6)))
+    assert np.array_equal(a[0], b[0]) and a[2] == b[2]
+    cfg = AugConfig(crop=(320, 320), p_shrink=1.0, shrink=(0.6, 0.85))
+    rng = np.random.default_rng(3)
+    seen = 0
+    for _ in range(10):
+        view, lab, info = random_view(frame, label, rng, cfg)
+        assert view.shape == (320, 320, 3) and info["angle"] == 0.0 and info["perspective"] == 0.0 and info["shrink"] == 1.0
+        assert 0.6 <= info["scale"] <= 0.85
+        queries = stub_synth.sample_queries(lab, rng, 2)
+        enc = encode_sample(view, lab, queries, EncodeConfig(num_queries=2))
+        if lab.instances:  # the label sits on the resampled pixels: text cells are not background-coloured
+            ys, xs = np.nonzero(np.asarray(enc["char_map"]) >= 0)
+            if len(ys):
+                assert view[ys * 4 + 2, xs * 4 + 2].astype(np.int32).std() > 1.0
+
+        def edges(insts: list) -> np.ndarray:
+            """Left edge (tl -> bl) of every line: its length and direction."""
+            return np.array([np.asarray(i.quad, np.float64)[3] - np.asarray(i.quad, np.float64)[0] for i in insts]).reshape(-1, 2)
+
+        mine, ref = edges(lab.instances), edges(label.instances) * info["scale"]
+        for e in mine:  # every surviving line is an original one scaled, not rotated
+            assert np.abs(ref - e).max(1).min() < 0.3
+        seen += len(lab.instances)
+    assert seen > 0
+
+
+@pytest.mark.unit
 def test_span_dataclass_roundtrip_through_io() -> None:
     from qts.io import query_from_dict, query_to_dict
 

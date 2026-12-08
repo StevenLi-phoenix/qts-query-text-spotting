@@ -34,6 +34,11 @@ class DecodeConfig:
     min_cells: int = 1
     max_components: int = 64  # only the largest components are decoded (bounds the cost on noisy maps)
     near_frac: float = 0.25  # share of a component's cells (the closest ones) that vote for a corner
+    # ... but only cells that see the corner from at most this many text heights away (0 = no limit): on a long
+    # line a quarter of the cells reaches 10 heights and more, where the regression is trained with a low weight
+    near_heights: float = 3.0
+    near_min: int = 8  # votes kept whatever the distance
+    vote_trim: float = 0.3  # votes farther than this many text heights from the median vote are dropped (0 = off)
     line_fit_min_cells: int = 6
     line_fit_min_aspect: float = 2.5  # fit edge lines only when the span is this many heights long
 
@@ -80,13 +85,22 @@ def decode_query(prob: np.ndarray, geo: np.ndarray, cfg: DecodeConfig | None = N
         votes = centres[:, None, :] + off
         m = len(xs)
         take = max(1, int(np.ceil(cfg.near_frac * m)))
+        height = float(np.median(np.linalg.norm(off[:, 4] - off[:, 5], axis=1)))
         corners = np.zeros((4, 2))
         for c in range(4):
             dist = np.linalg.norm(off[:, c], axis=1)
-            near = np.argsort(dist)[:take]
-            wts = p[near]
-            corners[c] = (votes[near, c] * wts[:, None]).sum(0) / wts.sum()
-        height = float(np.median(np.linalg.norm(off[:, 4] - off[:, 5], axis=1)))
+            order = np.argsort(dist)
+            k = take
+            if cfg.near_heights > 0:
+                within = int(np.searchsorted(dist[order], cfg.near_heights * max(height, float(STRIDE))))
+                k = min(take, max(within, min(cfg.near_min, m)))
+            near = order[:k]
+            v, wts = votes[near, c], p[near]
+            if cfg.vote_trim > 0 and k >= 3:
+                ok = np.linalg.norm(v - np.median(v, axis=0), axis=1) <= cfg.vote_trim * max(height, float(STRIDE))
+                if ok.any():
+                    v, wts = v[ok], wts[ok]
+            corners[c] = (v * wts[:, None]).sum(0) / wts.sum()
         length = 0.5 * (np.linalg.norm(corners[1] - corners[0]) + np.linalg.norm(corners[2] - corners[3]))
         for edge, (a, b) in ((4, (0, 1)), (5, (3, 2))):
             pts = votes[:, edge]

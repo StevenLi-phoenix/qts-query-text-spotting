@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import signal
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -32,10 +33,13 @@ from qts.data.dataset import DataConfig, Triple, make_loader, to_device
 from qts.data.glyphs import GlyphRenderer
 from qts.model.config import ModelConfig
 from qts.model.decode import DecodeConfig
+from qts.model.distill import TEACHER_KEYS, DistillConfig, distill_loss
 from qts.model.loss import LossConfig, QTSLoss
-from qts.model.qts import QTSModel, build_model, load_weights
+from qts.model.qts import QTSModel, build_model, inherit_weights, load_weights
 
 log = logging.getLogger("qts.train")
+
+_STOP = {"requested": False}  # set by SIGTERM (see ``main``): checkpoint at the next step, then leave the loop cleanly
 
 
 @dataclass
@@ -59,9 +63,15 @@ class TrainConfig:
     eval_sets: list[str] = field(default_factory=list)  # eval-set directories
     eval_limit: int | None = 200  # images per eval set (None = all)
     eval_score_thr: float = 0.5
+    eval_scales: list[float] = field(default_factory=lambda: [1.0])  # input scales of the in-training evaluation (qts.infer --scales)
     seed: int = 0
     device: str = "cuda"
     max_bad_steps: int = 20  # consecutive non-finite losses before giving up
+    # ---- distillation (qts.model.distill): a checkpoint of the teacher; "" = train from the labels only
+    teacher: str = ""
+    teacher_inherit: bool = True  # start the query side (and the aggregator where the widths agree) from the teacher
+    inherit_lr_mult: float = 0.3  # learning-rate factor of the inherited tensors
+    inherit_freeze_steps: int = 1000  # ... which stay fixed while the new backbone is still noise
 
 
 @dataclass
@@ -71,6 +81,7 @@ class Config:
     data: DataConfig = field(default_factory=DataConfig)
     decode: DecodeConfig = field(default_factory=DecodeConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
+    distill: DistillConfig = field(default_factory=DistillConfig)
 
 
 # ----------------------------------------------------------------------------- config plumbing
@@ -155,16 +166,31 @@ class ModelEMA:
             v.copy_(s)
 
 
-def make_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.Optimizer:
-    """AdamW; weight decay only on conv / linear weights (not on norms, biases, embeddings, scalars)."""
-    decay, no_decay = [], []
+def make_optimizer(
+    model: nn.Module, lr: float, weight_decay: float, slow: Sequence[str] = (), slow_mult: float = 1.0
+) -> torch.optim.Optimizer:
+    """AdamW; weight decay only on conv / linear weights (not on norms, biases, embeddings, scalars).
+
+    Parameters named in ``slow`` (weights inherited from a teacher) form their own groups, marked with
+    ``lr_mult`` = ``slow_mult``; the training loop multiplies the scheduled rate by it.
+    """
+    slow_set = set(slow)
+    decay, no_decay, decay_s, no_decay_s = [], [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         plain = p.ndim <= 1 or any(s in name for s in ("pos_f", "pos_b", "len_emb", ".bn.", "norm", "null"))
-        (no_decay if plain else decay).append(p)
-    groups = [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
-    log.info("optimizer: %d decayed tensors, %d without decay", len(decay), len(no_decay))
+        if name in slow_set:
+            (no_decay_s if plain else decay_s).append(p)
+        else:
+            (no_decay if plain else decay).append(p)
+    groups = [{"params": decay, "weight_decay": weight_decay, "lr_mult": 1.0}, {"params": no_decay, "weight_decay": 0.0, "lr_mult": 1.0}]
+    if decay_s or no_decay_s:
+        groups += [{"params": decay_s, "weight_decay": weight_decay, "lr_mult": slow_mult, "inherited": True},
+                   {"params": no_decay_s, "weight_decay": 0.0, "lr_mult": slow_mult, "inherited": True}]  # fmt: skip
+        groups = [g for g in groups if g["params"]]
+    log.info("optimizer: %d decayed tensors, %d without decay; %d inherited tensors at %.2f x lr", len(decay) + len(decay_s),
+             len(no_decay) + len(no_decay_s), len(decay_s) + len(no_decay_s), slow_mult)  # fmt: skip
     fused = all(p.is_cuda for g in groups for p in g["params"])
     return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.999), fused=fused)
 
@@ -224,7 +250,7 @@ def run_eval(model: QTSModel, cfg: Config, step: int, out_dir: Path, writer: Any
     if not cfg.train.eval_sets:
         return results
     was_training = model.training
-    predictor = Predictor(model, device=cfg.train.device, amp=cfg.train.amp, decode=cfg.decode)
+    predictor = Predictor(model, device=cfg.train.device, amp=cfg.train.amp, decode=cfg.decode, scales=tuple(cfg.train.eval_scales))
     for root_s in cfg.train.eval_sets:
         root = Path(root_s)
         if not (root / "index.jsonl").exists():
@@ -281,7 +307,21 @@ def train(
     if tc.channels_last and device.type == "cuda":
         model = model.to(memory_format=torch.channels_last)
     criterion = QTSLoss(cfg.loss)
-    opt = make_optimizer(model, tc.lr, tc.weight_decay)
+    teacher: QTSModel | None = None
+    inherited: list[str] = []
+    if tc.teacher:
+        tck = torch.load(tc.teacher, map_location="cpu", weights_only=False)
+        tstate = tck.get("ema") or tck["model"]
+        teacher = build_model(ModelConfig.from_dict(tck["model_cfg"]))
+        load_weights(teacher, tstate, f"teacher {tc.teacher}")
+        teacher = teacher.to(device).eval().requires_grad_(False)
+        if tc.channels_last and device.type == "cuda":
+            teacher = teacher.to(memory_format=torch.channels_last)
+        if tc.teacher_inherit:
+            inherited = inherit_weights(model, tstate, f"teacher {tc.teacher} (its step {tck.get('step')})")
+        log.info("distilling from %s (step %s, %.2f M parameters)", tc.teacher, tck.get("step"), sum(p.numel() for p in teacher.parameters()) / 1e6)
+        del tck
+    opt = make_optimizer(model, tc.lr, tc.weight_decay, inherited, tc.inherit_lr_mult)
     scaler = torch.amp.GradScaler(enabled=use_amp)
     ema = ModelEMA(model, tc.ema_decay, tc.ema_warmup)
     fingerprint = GlyphRenderer().fingerprint()
@@ -350,17 +390,35 @@ def train(
     for batch in loader:
         if step >= tc.steps:
             break
+        if _STOP["requested"]:
+            log.warning("termination requested: writing last.pt at step %d and stopping", step)
+            checkpoint("last.pt")
+            break
         t_fetch = time.perf_counter()
         t_data += t_fetch - t_last
         worker_t += batch.pop("timing")
         batch = to_device(batch, device)
         lr = lr_at(step, tc)
         for g in opt.param_groups:
-            g["lr"] = lr
+            frozen = g.get("inherited", False) and step < tc.inherit_freeze_steps
+            g["lr"] = 0.0 if frozen else lr * g.get("lr_mult", 1.0)
         images = batch["image"].permute(0, 3, 1, 2)  # uint8 NHWC storage == channels_last NCHW
         with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
+            t_out = None
+            if teacher is not None:
+                # teacher first: its forward peak then does not sit on top of the student's graph
+                with torch.no_grad():
+                    t_full = teacher(images, batch["glyphs"][:, None], batch["qidx"], batch["qmask"])
+                t_out = {k: t_full[k] for k in TEACHER_KEYS}
+                t_out["align"] = {k: v for k, v in t_out["align"].items() if k != "att8"}
+                del t_full
             out = model(images, batch["glyphs"][:, None], batch["qidx"], batch["qmask"])
             loss, logs = criterion(out, batch, model)
+            if t_out is not None:
+                d_loss, d_logs = distill_loss(out, t_out, batch, cfg.distill)
+                loss = loss + d_loss
+                logs.update(d_logs)
+                logs["loss"] = loss.detach()
         opt.zero_grad(set_to_none=True)
         if not torch.isfinite(loss):
             bad += 1
@@ -399,7 +457,7 @@ def train(
                 "step %d/%d lr %.2e loss %.4f | align %.3f (pos %.3f tn %.3f bg %.3f acc %.2f) aux %.3f (acc %.2f) "
                 "match %.4f dice %.3f geo %.3f (corner %.2fh edge %.2fh) | pos-prob %.2f neg-peak %.2f | gnorm %.2f "
                 "(skipped %.0f%%) scale %.1f | hardneg %.3f (p %.2f) chain %.3f (pos-acc %.2f neg-fired %.2f theta %.3f) "
-                "on-match %.2f/%.2f near-miss-long %.0f%% peak %.2f | %.2f it/s %.0f img/s data-wait %.0f%% worker ms gen %.0f aug %.0f enc %.0f | mem %.1fG",
+                "on-match %.2f/%.2f near-miss-long %.0f%% peak %.2f%s | %.2f it/s %.0f img/s data-wait %.0f%% worker ms gen %.0f aug %.0f enc %.0f | mem %.1fG",
                 step, tc.steps, lr, avg["loss"], avg["align"], avg["align_pos"], avg["align_textnull"], avg["align_bg"],
                 avg["align_acc_pos"], avg["aux"], avg["aux_acc_char"], avg["match_focal"], avg["match_dice"], avg["geo"],
                 avg.get("geo_corner_err_h", float("nan")), avg.get("geo_edge_err_h", float("nan")), avg["match_pos_prob"],
@@ -407,8 +465,11 @@ def train(
                 avg.get("hardneg", 0.0), avg.get("hardneg_prob", 0.0), avg.get("chain", 0.0), avg.get("chain_acc_pos", 0.0),
                 avg.get("chain_neg_fired", 0.0), avg.get("chain_theta", 0.0), avg.get("chain_acc_match", 0.0),
                 avg.get("chain_tgt_match", 0.0), avg.get("frac_nearmiss_long", 0.0) * 100,
-                avg.get("nearmiss_long_peak", 0.0), its, its * tc.batch_size, data_frac * 100,
-                wt[0], wt[1], wt[2], mem,
+                avg.get("nearmiss_long_peak", 0.0),
+                "" if "distill" not in avg else " | distill {:.3f} (P {:.3f} cos-text {:.2f} feat {:.3f} align-kl {:.3f} match {:.4f} geo {:.3f})".format(
+                    avg["distill"], avg["d_p"], avg["d_p_cos_text"], avg.get("d_feat", float("nan")), avg.get("d_align", float("nan")),
+                    avg["d_match"], avg.get("d_geo", float("nan"))),
+                its, its * tc.batch_size, data_frac * 100, wt[0], wt[1], wt[2], mem,
             )  # fmt: skip
             if writer is not None:
                 for k, v in avg.items():
@@ -449,6 +510,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("overrides", nargs="*", help="section.key=value")
     a = ap.parse_args(argv)
     cfg = load_config(a.config, a.overrides)
+    # SIGTERM: finish the current step, write last.pt and shut the loader workers down (a plain kill of the
+    # main process leaves workers blocked on their result queue, holding the GPU memory)
+    signal.signal(signal.SIGTERM, lambda *_: _STOP.update(requested=True))
     train(cfg, a.resume, init=a.init)
     return 0
 

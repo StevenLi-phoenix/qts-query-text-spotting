@@ -31,9 +31,11 @@ def pack_tokens(qmask: torch.Tensor) -> dict[str, torch.Tensor]:
     """
     b, k, length = qmask.shape
     flat = qmask.reshape(b, k * length)
-    identity = bool(flat.all())
+    identity = k == 1 or bool(flat.all())
     if identity:
-        # nothing to pack (e.g. a single unpadded query at inference / export): no sort, no gather
+        # nothing to pack: a single query (padded to a fixed length or not) or unpadded queries. No sort, no
+        # gather, no data-dependent shape: this is the static path used for export. Padded characters stay
+        # on the token axis and are removed by the zero columns of ``member``.
         order = torch.arange(k * length, device=qmask.device).expand(b, k * length)
         tmask = flat
     else:
@@ -66,7 +68,9 @@ class Aligner(nn.Module):
     can point at ``n`` while a text pixel whose glyph is not in the query loses to the null slot through the
     learned ``null_bias`` margin (a separate bias on the character logits would be redundant: the softmax
     is shift invariant). The per-query softmax is evaluated on the packed token axis with one batched
-    matmul against the membership matrix, in float32 (|logit| <= scale_max + |null_bias|, so exp is safe).
+    matmul against the membership matrix. Before the exponential every cell's logits are shifted by their
+    maximum over (all characters, null), which the softmax of each query does not see: the exponentials then
+    lie in (0, 1] and the same code is exact in half precision (exp(scale_max) alone would overflow it).
     """
 
     def __init__(self, cfg: ModelConfig) -> None:
@@ -127,10 +131,12 @@ class Aligner(nn.Module):
         null = torch.matmul(n_hat.to(pf.dtype).view(1, 1, d), pf).squeeze(1).float() + self.null_bias  # (B, N)
         null = null.clamp(-60.0, 60.0)  # null_bias is unbounded: keep exp() finite in float32 whatever it learns
         with torch.autocast(p_hat.device.type, enabled=False):
-            e = torch.exp(logits.float())  # padded tokens are removed by the zero columns of ``member``
+            lf = logits.float()
+            shift = torch.maximum(lf.amax(1), null)  # (B, N): the same for every query of the image
+            e = torch.exp(lf - shift[:, None, :])  # padded tokens are removed by the zero columns of ``member``
             mix = (member[:, :, None, :] * vals.transpose(1, 2)[:, None, :, :]).reshape(b, k * c, t)
             num = torch.bmm(mix, e).view(b, k, c, n)
-            inv = 1.0 / (num[:, :, c - 1] + torch.exp(null)[:, None, :])  # 1 / (sum_i e_i + e_null)
+            inv = 1.0 / (num[:, :, c - 1] + torch.exp(null - shift)[:, None, :])  # 1 / (sum_i e_i + e_null)
             x = num * inv[:, :, None, :]
             att8 = None
             if want_att8:
