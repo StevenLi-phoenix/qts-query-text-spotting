@@ -20,7 +20,7 @@ import shapely
 from qts.eval.geometry import areas, corner_errors, intersection_areas, iou_matrix, quad_height, quad_poly
 from qts.eval.predictions import PredLine
 from qts.io import EvalItem
-from qts.types import QueryTarget
+from qts.types import QueryTarget, is_fuzzy_variant
 
 log = logging.getLogger(__name__)
 
@@ -191,6 +191,7 @@ class BuildStats:
     n_missing_lines: int = 0
     n_extra_lines: int = 0
     n_filtered_queries: int = 0
+    n_fuzzy_queries: int = 0  # one-edit variants left out of the score (``fuzzy_min_len``)
     n_dropped_dets: int = 0
     notes: list[str] = field(default_factory=list)
 
@@ -202,6 +203,7 @@ def build_cases(
     only_queries: Sequence[str] | None = None,
     only_predicted_queries: bool = False,
     max_dets: int = 50,
+    fuzzy_min_len: int = 0,
 ) -> tuple[list[Case], BuildStats]:
     stats = BuildStats(n_items=len(items))
     wanted: set[str] | None = set(only_queries) if only_queries else None
@@ -214,6 +216,11 @@ def build_cases(
         for q in it.queries:
             if wanted is not None and q.text not in wanted:
                 stats.n_filtered_queries += 1
+                continue
+            if not q.spans and is_fuzzy_variant(q.text, q.neg_kind, fuzzy_min_len):
+                # a one-edit variant of an on-screen string: reporting it is the wanted behaviour, not an error,
+                # and the set has no box for it, so it is neither a positive nor a negative here
+                stats.n_fuzzy_queries += 1
                 continue
             key = (it.image, q.text)
             line = preds.get(key)

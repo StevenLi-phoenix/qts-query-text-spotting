@@ -94,6 +94,11 @@ data:
   source: synth
   generator: qts.synth:SynthGenerator
   query_sampler: qts.synth:sample_queries
+  # fuzzy matching (user decision): a query one edit away from an on-screen string of >= 6 inked characters is a
+  # positive with that string's box (a deliberately misspelled name / insult must be masked too); shorter strings
+  # keep their one-edit variants as negatives. 0 restores the strict behaviour.
+  query_sampler_kwargs:
+    fuzzy_min_len: 6
   generator_cfg: null
   split: train
   root: ''
@@ -181,7 +186,7 @@ decode:
 train:
   out_dir: runs/qts_s3
   batch_size: 16
-  steps: 250000
+  steps: 180000  # was 250000: the metrics sat on a plateau from 50k to 100k at lr 3.3e-4..4.5e-4; the shorter cosine brings the lr down now (2.1e-4 at 100k)
   lr: 0.0005
   weight_decay: 0.05
   warmup_steps: 1000
@@ -202,6 +207,7 @@ train:
   - data/eval/ksp_subs  # large subtitles: the first thing a too small scale mix forgets
   eval_limit: 700
   eval_score_thr: 0.5
+  eval_fuzzy_min_len: 6
   eval_scales:
   - 1.0
   seed: 0

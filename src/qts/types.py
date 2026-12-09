@@ -20,6 +20,17 @@ import numpy as np
 
 Quad = np.ndarray  # (4, 2) float32, reading order tl, tr, br, bl
 
+# Fuzzy matching (docs/DESIGN.md section 1): a query that differs by ONE such edit from an on-screen string of
+# at least ``fuzzy_min_len`` inked characters counts as that string (it is reported, with the string's box).
+FUZZY_KINDS = ("substitute", "confusable", "swap", "insert", "delete")
+
+
+def is_fuzzy_variant(text: str, neg_kind: str | None, fuzzy_min_len: int) -> bool:
+    """True for a negative query of an eval set that fuzzy matching would report: a one-edit variant long enough.
+
+    The length is taken on the query itself (the on-screen original differs by at most one character)."""
+    return fuzzy_min_len > 0 and neg_kind in FUZZY_KINDS and sum(1 for c in text if not c.isspace()) >= fuzzy_min_len
+
 
 @dataclass
 class CharBox:

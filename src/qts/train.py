@@ -65,6 +65,7 @@ class TrainConfig:
     eval_sets: list[str] = field(default_factory=list)  # eval-set directories
     eval_limit: int | None = 200  # images per eval set (None = all)
     eval_score_thr: float = 0.5
+    eval_fuzzy_min_len: int = 0  # leave one-edit variants this long out of the in-loop scores (fuzzy matching)
     eval_scales: list[float] = field(default_factory=lambda: [1.0])  # input scales of the in-training evaluation (qts.infer --scales)
     seed: int = 0
     device: str = "cuda"
@@ -220,7 +221,7 @@ def _numeric_leaves(d: Any, prefix: str = "", depth: int = 0) -> dict[str, float
     return out
 
 
-def external_eval(root: Path, pred: Path, out_json: Path, limit: int | None) -> dict[str, float] | None:
+def external_eval(root: Path, pred: Path, out_json: Path, limit: int | None, fuzzy_min_len: int = 0) -> dict[str, float] | None:
     """Score with ``qts.eval`` when that module is available; any failure is logged and skipped.
 
     ``limit``: the predictions cover only the first ``limit`` items of the index (``run_evalset(..., limit)``);
@@ -231,7 +232,7 @@ def external_eval(root: Path, pred: Path, out_json: Path, limit: int | None) -> 
         log.info("qts.eval not available (%s): external scoring skipped", exc)
         return None
     try:
-        rep = score(root, pred, ScoreConfig(limit=limit) if limit is not None else None)
+        rep = score(root, pred, ScoreConfig(limit=limit, fuzzy_min_len=fuzzy_min_len))
         out_json.write_text(json.dumps(rep, ensure_ascii=False, indent=1, default=str) + "\n", encoding="utf-8")
         try:
             from qts.eval.report import format_report
@@ -266,19 +267,21 @@ def run_eval(model: QTSModel, cfg: Config, step: int, out_dir: Path, writer: Any
         try:
             t0 = time.perf_counter()
             speed = run_evalset(predictor, root, pred_path, cfg.train.eval_limit)
-            quick = quick_eval(root, pred_path, score_thr=cfg.train.eval_score_thr, limit=cfg.train.eval_limit)
+            quick = quick_eval(
+                root, pred_path, score_thr=cfg.train.eval_score_thr, limit=cfg.train.eval_limit, fuzzy_min_len=cfg.train.eval_fuzzy_min_len
+            )
             log.info(
                 "eval %s @ step %d (%.1f s): F1 %.3f (P %.3f R %.3f, tp %d fp %d fn %d) corner err %.3f h "
-                "near-miss fired %d/%d, negatives fired %d/%d, %.1f ms/frame",
+                "near-miss fired %d/%d, negatives fired %d/%d, fuzzy variants fired %d/%d, %.1f ms/frame",
                 name, step, time.perf_counter() - t0, quick["f1"], quick["precision"], quick["recall"], quick["tp"],
                 quick["fp"], quick["fn"], quick["corner_err_mean"], quick["near_miss_fired"], quick["near_miss_queries"],
-                quick["neg_fired"], quick["neg_queries"], speed["ms_frame_mean"],
+                quick["neg_fired"], quick["neg_queries"], quick["fuzzy_fired"], quick["fuzzy_queries"], speed["ms_frame_mean"],
             )  # fmt: skip
             for k, v in {**quick, **speed}.items():
                 results[f"{name}/{k}"] = v
                 if writer is not None and math.isfinite(v):
                     writer.add_scalar(f"eval_{name}/{k}", v, step)
-            ext = external_eval(root, pred_path, pred_path.with_suffix(".report.json"), cfg.train.eval_limit)
+            ext = external_eval(root, pred_path, pred_path.with_suffix(".report.json"), cfg.train.eval_limit, cfg.train.eval_fuzzy_min_len)
             for k, v in (ext or {}).items():
                 if writer is not None:
                     writer.add_scalar(f"qtseval_{name}/{k}", v, step)

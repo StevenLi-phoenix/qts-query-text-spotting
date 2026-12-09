@@ -28,13 +28,13 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
 
 from qts.synth.negatives import DEFAULT_NEG_WEIGHTS, make_near_negatives
-from qts.types import FrameLabel, QueryTarget, Span, TextInstance
+from qts.types import FUZZY_KINDS, FrameLabel, QueryTarget, Span, TextInstance
 
 log = logging.getLogger(__name__)
 
@@ -454,8 +454,14 @@ def sample_queries(
     pos_frac: float = 0.5,
     neg_weights: dict[str, float] | None = None,
     max_ignore_only: float = 0.1,
+    fuzzy_min_len: int = 0,
 ) -> list[QueryTarget]:
     """``k`` queries with ground truth for one frame: ~``pos_frac`` positives, rest verified negatives.
+
+    ``fuzzy_min_len`` > 0 (fuzzy matching, docs/DESIGN.md section 1): a query that differs by ONE edit
+    (substitute / confusable / swap / insert / delete) from an on-screen string with at least that many inked
+    characters is a positive whose box is the box of the on-screen string (``Span.char_quads`` empty: the
+    characters no longer correspond one to one). Shorter strings keep their one-edit variants as negatives.
 
     Queries whose only occurrences are ambiguous (ignore spans, e.g. tiny or faded text) can be
     returned with ``neg_kind=None`` and no spans (at most ``max_ignore_only`` of ``k``); they carry
@@ -510,7 +516,17 @@ def sample_queries(
             src = get_text_source().player_name(rng) if rng.random() < 0.3 else get_text_source().zh_phrase(rng)
         negs = make_near_negatives(src, rng, 1, kinds=neg_w, forbid=on_screen, max_len=max_len)
         for s, kind in negs:
-            out.append(QueryTarget(text=s, spans=[], ignore_spans=[], neg_kind=kind))
+            fuzzy = None
+            if fuzzy_min_len > 0 and kind in FUZZY_KINDS and sum(1 for c in src if not c.isspace()) >= fuzzy_min_len:
+                tq = _target(idx, src, None, MIN_PX, MIN_OPACITY)
+                if tq.spans or tq.ignore_spans:  # the source really is on screen: its variant matches there
+                    fuzzy = QueryTarget(
+                        text=s,
+                        spans=[replace(sp, char_quads=[]) for sp in tq.spans],
+                        ignore_spans=[replace(sp, char_quads=[]) for sp in tq.ignore_spans],
+                        neg_kind=None,
+                    )
+            out.append(fuzzy or QueryTarget(text=s, spans=[], ignore_spans=[], neg_kind=kind))
             used.add(s)
             n_neg -= 1
     # truncated-short negatives (screen shows < 40 % of the query + ellipsis) are produced by

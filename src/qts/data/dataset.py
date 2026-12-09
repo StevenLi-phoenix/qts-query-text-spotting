@@ -75,6 +75,7 @@ class DataConfig:
     source: str = "synth"  # synth | evalset
     generator: str = "qts.synth:SynthGenerator"  # "module:attr" or "path/to/file.py:attr"
     query_sampler: str = "qts.synth:sample_queries"
+    query_sampler_kwargs: dict[str, Any] = field(default_factory=dict)  # e.g. {"fuzzy_min_len": 6}
     generator_cfg: Any = None  # passed to the generator as ``cfg``
     split: str = "train"
     root: str = ""  # eval-set directory for source == "evalset"
@@ -221,7 +222,7 @@ class QTSDataset(Dataset):
             if self.augment and queries is None:
                 image, label, _ = random_view(image, label, rng, aug_cfg)
             if queries is None:
-                queries = self._sampler()(label, rng, cfg.enc.num_queries, max_len=cfg.enc.max_len)
+                queries = self._sampler()(label, rng, cfg.enc.num_queries, max_len=cfg.enc.max_len, **cfg.query_sampler_kwargs)
             t2 = time.perf_counter()
         sample = encode_sample(pad_to_multiple(image), label, queries, cfg.enc)
         t3 = time.perf_counter()

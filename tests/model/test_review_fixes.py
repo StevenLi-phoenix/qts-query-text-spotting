@@ -109,3 +109,28 @@ def test_export_graph_is_finite_when_an_embedding_cell_is_zero(tiny_cfg: ModelCo
     outs = out if isinstance(out, (tuple, list)) else [out]
     assert all(torch.isfinite(o).all() for o in outs)
     assert torch.isfinite(ref["match"]).all()
+
+
+@pytest.mark.unit
+def test_scorer_leaves_long_one_edit_variants_out_when_fuzzy(tmp_path: Path) -> None:
+    """With ``fuzzy_min_len`` a fired one-edit variant of a long string is not a false positive; a short one and a
+    shuffled one still are."""
+    q_pos = QueryTarget(text="a long player name", spans=[Span(quad=_quad(10, 20), char_quads=[])])
+    negs = [
+        QueryTarget(text="a long plaier name", spans=[], neg_kind="substitute"),
+        QueryTarget(text="abd", spans=[], neg_kind="substitute"),
+        QueryTarget(text="eman reyalp gnol a", spans=[], neg_kind="shuffle"),
+    ]
+    write_index(tmp_path / "set", [EvalItem(image="frames/0.png", queries=[q_pos, *negs])])
+    pred = tmp_path / "pred.jsonl"
+    with pred.open("w", encoding="utf-8") as f:
+        for q in [q_pos, *negs]:  # everything fires on the same box
+            dets = [detection_to_dict(Detection(quad=_quad(10, 20), score=0.9))]
+            f.write(json.dumps({"image": "frames/0.png", "query": q.text, "dets": dets, "ms": 1.0}) + "\n")
+    strict = quick_eval(tmp_path / "set", pred)
+    fuzzy = quick_eval(tmp_path / "set", pred, fuzzy_min_len=6)
+    assert (strict["tp"], strict["fp"]) == (1, 3)
+    assert (fuzzy["tp"], fuzzy["fp"], fuzzy["fuzzy_fired"], fuzzy["fuzzy_queries"]) == (1, 2, 1.0, 1.0)
+    assert external_eval(tmp_path / "set", pred, tmp_path / "rep.json", None, 6) is not None
+    rep = json.loads((tmp_path / "rep.json").read_text())
+    assert rep["counts"]["n_fuzzy_queries"] == 1 and rep["n_cases"] == 3

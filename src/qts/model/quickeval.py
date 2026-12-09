@@ -16,7 +16,7 @@ import numpy as np
 from shapely.geometry import Polygon
 
 from qts.io import detection_from_dict, read_index
-from qts.types import Detection, QueryTarget
+from qts.types import Detection, QueryTarget, is_fuzzy_variant
 
 log = logging.getLogger(__name__)
 
@@ -76,12 +76,15 @@ def match_query(dets: list[Detection], qt: QueryTarget, iou_thr: float) -> dict[
 
 
 def quick_eval(
-    root: Path, pred_path: Path, iou_thr: float = 0.5, score_thr: float = 0.5, limit: int | None = None
+    root: Path, pred_path: Path, iou_thr: float = 0.5, score_thr: float = 0.5, limit: int | None = None, fuzzy_min_len: int = 0
 ) -> dict[str, float]:
     """Score a prediction JSONL against an eval-set directory at one score threshold.
 
     ``limit``: only the first ``limit`` items of the index are scored (the predictions were made with the same
-    limit); without it every item of the index counts, and items without a prediction line count as missed."""
+    limit); without it every item of the index counts, and items without a prediction line count as missed.
+    ``fuzzy_min_len`` > 0: negative queries that are a one-edit variant of that length or more are left out of
+    precision / recall (fuzzy matching reports them on purpose); how many of them fired is returned as
+    ``fuzzy_fired`` / ``fuzzy_queries``."""
     preds: dict[tuple[str, str], list[Detection]] = {}
     ms: dict[str, float] = {}
     with Path(pred_path).open(encoding="utf-8") as f:
@@ -95,7 +98,7 @@ def quick_eval(
     errs: list[float] = []
     ious: list[float] = []
     near_total = near_fired = neg_total = neg_fired = pos_total = pos_fired = 0
-    missing = 0
+    missing = fuzzy_total = fuzzy_fired = 0
     for n_item, item in enumerate(read_index(Path(root))):
         if limit is not None and n_item >= limit:
             break
@@ -104,6 +107,10 @@ def quick_eval(
             if key not in preds:
                 missing += 1
             dets = [d for d in preds.get(key, []) if d.score >= score_thr]
+            if not qt.spans and is_fuzzy_variant(qt.text, qt.neg_kind, fuzzy_min_len):
+                fuzzy_total += 1
+                fuzzy_fired += int(len(dets) > 0)
+                continue
             r = match_query(dets, qt, iou_thr)
             tp, fp, fn = tp + r["tp"], fp + r["fp"], fn + r["fn"]
             errs += r["corner_err"]
@@ -124,6 +131,8 @@ def quick_eval(
     return {
         "precision": prec,
         "recall": rec,
+        "fuzzy_queries": float(fuzzy_total),
+        "fuzzy_fired": float(fuzzy_fired),
         "f1": 2 * prec * rec / max(prec + rec, 1e-9),
         "tp": float(tp),
         "fp": float(fp),

@@ -60,6 +60,9 @@ class ScoreConfig:
     tracking: bool = True
     jitter_gap: int = 1  # largest frame distance of a jitter pair (1 = strictly consecutive frames)
     limit: int | None = None  # only the first N items of the index (a prediction made with ``--limit N``)
+    # fuzzy matching: negative queries that are a one-edit variant (qts.types.FUZZY_KINDS) with at least this many
+    # inked characters are left out (reporting them is wanted, see docs/DESIGN.md section 1); 0 = they are negatives
+    fuzzy_min_len: int = 0
     name: str = ""
 
     @property
@@ -445,11 +448,13 @@ def score_cases(
             "group_by": list(cfg.group_by),
             "max_dets": cfg.max_dets,
             "limit": cfg.limit,
+            "fuzzy_min_len": cfg.fuzzy_min_len,
         },
         "counts": {
             "n_items": stats.n_items if stats else None,
             "n_cases": len(cases),
             "n_missing_lines": stats.n_missing_lines if stats else None,
+            "n_fuzzy_queries": stats.n_fuzzy_queries if stats else None,
             "n_extra_lines": stats.n_extra_lines if stats else None,
             "n_dropped_dets": stats.n_dropped_dets if stats else None,
             "n_ambiguous_cases": int(tb.ambiguous.sum()),
@@ -473,7 +478,7 @@ def score(eval_root: Path, pred_path: Path, cfg: ScoreConfig | None = None) -> d
         items = items[: cfg.limit]
     preds = read_predictions(pred_path)
     cases, stats = build_cases(
-        items, preds, cfg.iou_thrs, cfg.only_queries or None, cfg.only_predicted_queries, cfg.max_dets
+        items, preds, cfg.iou_thrs, cfg.only_queries or None, cfg.only_predicted_queries, cfg.max_dets, cfg.fuzzy_min_len
     )
     log.info("built %d cases from %d items in %.1fs", len(cases), len(items), time.time() - t0)
     report = score_cases(cases, cfg, stats, list(preds.values()))

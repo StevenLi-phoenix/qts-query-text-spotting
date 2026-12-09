@@ -31,6 +31,7 @@ def cmd_score(a: argparse.Namespace) -> int:
         tracking=not a.no_tracking,
         jitter_gap=a.jitter_gap,
         limit=a.limit or None,
+        fuzzy_min_len=a.fuzzy_min_len,
         name=a.name or "",
     )
     rep = score(Path(a.eval), Path(a.pred), cfg)
@@ -82,6 +83,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--height-bins", default="8,12,16,20,28,40", help="GT text-height bin edges in px")
     s.add_argument("--only-query", action="append", help="restrict to this query string (repeatable)")
+    s.add_argument(
+        "--fuzzy-min-len",
+        type=int,
+        default=0,
+        help="leave out negative queries that are a one-edit variant with at least this many inked characters "
+        "(fuzzy matching reports them on purpose); 0 = score them as negatives",
+    )
     s.add_argument(
         "--only-predicted-queries",
         action="store_true",
