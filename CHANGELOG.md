@@ -17,12 +17,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 - Single-graph CoreML export (`qts.model.export`) and Mac benchmark kit (`tools/bench_mac/`).
 - `qts.video --input-size auto|native|WxH`: sources larger than the network input (default 1280x720) are shrunk before inference, quads are written in source pixels, resize is timed separately; tracker margin scales with frame height.
 - Offline-only inference options: multi-scale (`--scales`) and chunk verification (`--verify chunks`).
+- Mixed training views (`data.views`): 640x640 crops plus whole-frame 736x1280 views with their own batch size, probability and augmentation.
+- Synthetic captions: very large, very long and rotated lines as video-author overlays (`src/qts/synth/captions.py`), frame-level distribution tool (`tools/synth/dist.py`).
+- One-command final evaluation with OCR baseline comparison and hard-line verdicts (`tools/final_eval.py`).
+- Diagnostics (`tools/diag/`): per-query box quality, decode calibration grid, chain separation by edit kind, one-off match-bias shift.
+- `train.keep_eval_ckpts`: weights of every in-loop evaluation are kept for checkpoint selection.
+- Decode option `score_mode: core`: component score from the best half of its cells.
 
 ### Changed
 - Priorities set by the user: accurate boxes are the hard line, 16.6 ms per frame on a Mac mini M4 is the ideal, single-stage only, 1080p sources resized to the network input.
 - Training config `configs/qts_work.yaml`: geometry loss weight 3, mixed-scale views weighted towards native scale, full KSP set in the in-loop eval.
+- Match loss uses symmetric focal weights (`focal_alpha` 0.5, was 0.25): real matches no longer sit below the 0.5 threshold.
+- Decode scores components by their core cells by default (was the mean over all cells above `bin_thr`).
+- Chain threshold is bounded to [0.002, 0.5]; both scales are logged.
 
 ### Fixed
 - Wrapped pieces of a query count as positive spans (cross-line match).
 - KSP subtitle ground truth includes the outline (project-wide box convention).
 - Decode corner voting limited to cells within 3 text heights.
+- In-loop evaluation with `eval_limit` scored queries of unpredicted images as misses (wrong `synth_heldout` numbers, wrong `best.pt` choice); the scorer is now cut to the predicted items.
+- CoreML export graph divides by a floored embedding norm (0/0 NaN in fp16 on an all-zero cell).
+- `qts.video`: frames without a timestamp get an extrapolated one instead of NaN.
+- A changed configuration on `--resume` is logged as a diff and the previous `config.yaml` is kept.
+- `tools/final_eval.py`: cache keys cover amp/device/checkpoint content, baselines carry metadata, OCR never starts behind the skip switch, cuDNN benchmark off for timing.
