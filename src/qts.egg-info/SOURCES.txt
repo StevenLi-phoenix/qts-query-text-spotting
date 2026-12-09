@@ -1,7 +1,0 @@
-pyproject.toml
-src/qts/__init__.py
-src/qts.egg-info/PKG-INFO
-src/qts.egg-info/SOURCES.txt
-src/qts.egg-info/dependency_links.txt
-src/qts.egg-info/requires.txt
-src/qts.egg-info/top_level.txt
