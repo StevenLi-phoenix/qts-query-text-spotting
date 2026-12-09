@@ -83,7 +83,8 @@ deploy/mac/install.sh --prefix ~/qts              # venv (torch 2.7 + coremltool
 - Strings shorter than 6 inked characters are matched exactly; add their variants as separate queries.
 - Case-sensitive; queries up to 64 characters.
 - ~14 px text has ~1 px corner error per side; masking relies on the default margin. Large 90°-rotated text gets loose boxes.
-- Per-query cost: each extra query adds ~4.3 ms per frame on the Neural Engine.
+- Per-query cost: each extra query adds ~4.3 ms per frame on the Neural Engine. int8 does not pay off: weight-only int8
+  is not faster, W8A8 is 5% faster but moves corners by ~2 px (P95), too much for 14 px text; deployment stays fp16.
 
 ## Repository
 

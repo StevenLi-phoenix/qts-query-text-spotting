@@ -281,6 +281,7 @@ python -m qts.spot --video in.mp4 --ckpt runs/qts_s3/final.pt --queries-file wor
   | 45（一份敏感词表的大小写变体） | 210 ms/帧 | 275 ms | 约 520 ms |
 
   每多一个查询，神经引擎多约 4.3 ms、MPS 多约 10 ms；神经引擎和 GPU 在两个线程里同时跑并不重叠（实测两者串行），所以不拆分。和 PyTorch 在同一帧上检出的框数相同，角点最大偏差 0.09 px。
+  int8 也试过（单查询图，案例视频 105 帧）：只量化权重不提速（21.9 ms），检出数只有 48% 的帧与 PyTorch 一致；权重和激活都量化（W8A8，24 帧校准）只快 5%（21.3 ms），角点偏差 P95 从 0.06 px 涨到 2.3 px，对 14 px 的小字不可接受。所以部署用 fp16。
 - **安装**：`deploy/mac/install.sh [--prefix DIR] [--python-dir DIR]` 建 Python 3.12 环境（`deploy/mac/requirements.txt`：torch 2.7.0 + coremltools 9.0 + numpy 2.2.6；coremltools 9.0 转不了 torch 2.15 的追踪图，numpy 2.5 起它依赖的标量转换会报错），从 Hugging Face `Steven10429/qts-query-text-spotting` 按固定版本下载权重和查询字形字体（逐个校验 sha256），写出包装命令 `<prefix>/bin/qts-spot`，并自检字形指纹与权重一致。
 - **字体**：查询字形用固定字体栈（Debian/Ubuntu 的 `/usr/share/fonts` 路径）。没有这些包的机器把同一批文件（HF 仓库的 `fonts/` 目录）放在某处，设 `QTS_FONT_ROOT` 指过去；指纹只看文件名、大小和内容，与路径无关。
 
