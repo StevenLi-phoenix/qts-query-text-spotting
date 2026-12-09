@@ -1253,10 +1253,14 @@ class Outro(Scene):
         kit.text(c, tag, W / 2, 500, kit.F("semi", 38, x.lang, tag), INK, a * kit.ramp(t, 0.6, 1.2), align="c")
         la = kit.ramp(t, 1.2, 1.8) * out
         links = [("GitHub", "github.com/StevenLi-phoenix/qts-query-text-spotting"), ("Hugging Face", "huggingface.co/Steven10429/qts-query-text-spotting")]
+        fn, fu, gap = kit.font("semi", 24), kit.font("mono", 26), 30
+        wn = max(kit.text_w(n, fn) for n, _ in links)
+        wu = max(kit.text_w(u, fu) for _, u in links)
+        xc = (W - (wn + gap + wu)) / 2 + wn  # label/URL seam, so the whole block is centred
         for k, (n, u) in enumerate(links):
             yy = 610 + k * 62
-            kit.text(c, n, W / 2 - 40, yy, kit.font("semi", 24), MUTED, la, align="r")
-            kit.text(c, u, W / 2 - 10, yy, kit.font("mono", 26), CYAN, la)
+            kit.text(c, n, xc, yy, fn, MUTED, la, align="r")
+            kit.text(c, u, xc + gap, yy, fu, CYAN, la)
         kit.text(c, "Steven Li", W / 2, 800, kit.font("semi", 30), INK, kit.ramp(t, 1.8, 2.4) * out, align="c", tracking=0.3)
 
 
