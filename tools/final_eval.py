@@ -36,6 +36,7 @@ for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXP
     os.environ[_v] = _THREADS
 
 import argparse
+import hashlib
 import json
 import logging
 import time
@@ -66,6 +67,13 @@ HARD_LINE: tuple[tuple[str, str, str, float], ...] = (
 )
 OPTIONAL_CHECKS = {"jitter_mean"}  # only sets with clip sequences have it; absent = not applicable
 BASE_DEVICE_DEFAULT = "OCR worker default (GPU if usable)"
+# OCR-baseline settings the script passes explicitly (never left to the worker's defaults) and records in the baseline metadata
+OCR_CONFIG, OCR_VERSION, OCR_MODEL, OCR_DET_THRESH, OCR_BOX_THRESH, OCR_MIN_RATIO = "orig", "v6", "medium", 0.3, 0.5, 0.5
+TIMING_BASIS = (
+    "steady-state inference: `torch.backends.cudnn.benchmark` is OFF (no cuDNN algorithm search inside the timed calls, also on "
+    "the variable-size sets), the first frame of every set is run twice untimed as warm-up, CUDA is synchronised around every "
+    "timed stage"
+)
 
 
 @dataclass(frozen=True)
@@ -158,9 +166,34 @@ def is_complete(path: Path, expected: set[tuple[str, str]]) -> bool:
     return path.exists() and expected <= prediction_pairs(path)
 
 
+def _file_id(path: Path) -> dict[str, Any]:
+    """Cheap identity of a file whose content may change under the same path (size + mtime)."""
+    st = path.stat()
+    return {"size": st.st_size, "mtime": int(st.st_mtime)}
+
+
 def _ckpt_id(ckpt: Path) -> dict[str, Any]:
-    st = ckpt.stat()
-    return {"path": str(ckpt), "size": st.st_size, "mtime": int(st.st_mtime)}
+    """Cache identity of a checkpoint: the content hash (``best.pt`` is overwritten by the training under the same path);
+    path and mtime are informational only."""
+    h = hashlib.sha256()
+    with ckpt.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return {"sha256": h.hexdigest(), "size": ckpt.stat().st_size, "path": str(ckpt), "mtime": int(ckpt.stat().st_mtime)}
+
+
+def _ckpt_key(ckpt_id: dict[str, Any]) -> dict[str, Any]:
+    return {"sha256": ckpt_id.get("sha256"), "size": ckpt_id.get("size")}
+
+
+def _set_key(root: Path) -> dict[str, Any]:
+    """Identity of the eval set a prediction file belongs to (its index; frames are referenced by name)."""
+    idx = root / "index.jsonl"
+    return _file_id(idx) if idx.exists() else {}
+
+
+def _diff_keys(want: dict[str, Any], have: dict[str, Any]) -> list[str]:
+    return [k for k, v in want.items() if have.get(k) != v]
 
 
 # ------------------------------------------------------------------------------------------------ model inference
@@ -202,32 +235,47 @@ class ModelRunner:
             cfg = yaml.safe_load(run_cfg.read_text()) or cfg
             self.config_source = str(run_cfg)
         cfg = {**cfg, "decode": {**(cfg.get("decode") or {}), **(decode_over or {})}}
-        dec = {k: v for k, v in (cfg.get("decode") or {}).items() if k in DecodeConfig.__dataclass_fields__}
+        dec_all = cfg.get("decode") or {}
+        dec = {k: v for k, v in dec_all.items() if k in DecodeConfig.__dataclass_fields__}
+        if len(dec) != len(dec_all):
+            log.warning("decode keys not known to DecodeConfig are ignored: %s", sorted(set(dec_all) - set(dec)))
         self.decode = DecodeConfig(**dec)
         train_scales = (cfg.get("train") or {}).get("eval_scales") or [1.0]
         self.scales = parse_scales(scales if scales else train_scales)
         self.step = raw.get("step")
         del raw
-        if device.startswith("cuda"):
-            torch.backends.cudnn.benchmark = True
+        # benchmark mode would run a cuDNN algorithm search for every new input shape inside the timed calls; the variable-size
+        # sets (every image a different size) would then report search time as inference time
+        torch.backends.cudnn.benchmark = False
         self.device = device
+        self.threads = threads
+        self.torch_version = torch.__version__
         self.predictor = Predictor.from_checkpoint(
             ckpt, device=device, use_ema=use_ema, amp=amp, decode=self.decode, scales=self.scales
         )
         self.weights = "ema" if use_ema else "raw"
-        self._warm = False
+        self.amp = bool(self.predictor.amp)  # effective: Predictor ignores amp off the GPU
+        self._warm: set[str] = set()
 
     def config(self) -> dict[str, Any]:
+        """Everything that changes the predictions or their timings: part of the prediction-cache key."""
+        cpu = self.device == "cpu"
         return {
             "decode": asdict(self.decode),
             "scales": list(self.scales),
             "weights": self.weights,
             "step": self.step,
             "config_source": self.config_source,
+            "amp": self.amp,
+            "device": self.device,
+            "threads": self.threads if cpu else None,  # CPU timings depend on it (GPU ones do not)
+            "cudnn_benchmark": False,
+            "torch": self.torch_version,
         }
 
     def warm_up(self, root: Path) -> None:
-        if self._warm:
+        """Two untimed passes on the first frame of every set (per set: other image sizes, other first-use costs)."""
+        if str(root) in self._warm:
             return
         import cv2
 
@@ -237,7 +285,7 @@ class ModelRunner:
             texts = list(dict.fromkeys(q.text for q in it.queries))[:4] or ["warm up"]
             for _ in range(2):
                 self.predictor.predict(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), texts)
-        self._warm = True
+        self._warm.add(str(root))
 
     def predict_set(self, root: Path, out: Path, limit: int | None) -> dict[str, float]:
         from qts.infer import run_evalset
@@ -254,21 +302,26 @@ def predict_with_cache(
     limit: int | None,
     force: bool,
 ) -> tuple[Path, dict[str, Any]]:
-    """Prediction file of ``spec`` (made now, or reused when complete and made with the same inputs)."""
+    """Prediction file of ``spec`` (made now, or reused when complete and made with the same inputs).
+
+    Cache key = checkpoint content hash, limit, eval-set index identity, and everything ``runner.config()`` lists (decode,
+    scales, weights, effective amp, device, CPU threads, cuDNN mode, torch version, config source)."""
     root = _abs(spec.root)
     pred = out_dir / "preds" / f"{spec.name}.jsonl"
     meta_path = pred.with_suffix(".meta.json")
-    want = {"ckpt": ckpt_id, "limit": limit, **runner.config()}
+    want = {"ckpt": _ckpt_key(ckpt_id), "limit": limit, "set": _set_key(root), "device": runner.device, **runner.config()}
     expected = expected_pairs(root, limit)
     if not force and meta_path.exists() and is_complete(pred, expected):
         have = json.loads(meta_path.read_text())
-        if all(have.get(k) == v for k, v in want.items()):
+        diff = _diff_keys(want, have)
+        if not diff:
             log.info("[%s] reuse complete prediction %s (%d lines)", spec.name, pred, len(expected))
             return pred, have
-        log.info("[%s] existing prediction was made with other settings: redo", spec.name)
+        log.info("[%s] existing prediction was made with other settings (%s differ): redo", spec.name, ", ".join(diff))
+    meta_path.unlink(missing_ok=True)  # a half-written run must not leave metadata of the previous one behind
     t0 = time.time()
     summary = runner.predict_set(root, pred, limit)
-    meta = {**want, "summary": summary, "device": runner.device, "seconds": round(time.time() - t0, 1)}
+    meta = {**want, "ckpt_path": ckpt_id.get("path"), "ckpt_mtime": ckpt_id.get("mtime"), "summary": summary, "seconds": round(time.time() - t0, 1)}
     if not is_complete(pred, expected):
         missing = len(expected - prediction_pairs(pred))
         raise RuntimeError(f"prediction {pred} is incomplete: {missing} of {len(expected)} (image, query) lines missing")
@@ -277,16 +330,77 @@ def predict_with_cache(
 
 
 # ------------------------------------------------------------------------------------------------ baselines
+def baseline_want(b: BaselineSpec) -> dict[str, Any]:
+    """Settings that decide the content of a generated baseline prediction file (compared before every reuse)."""
+    raw = _abs(b.from_raw) if b.from_raw else None
+    return {
+        "config": OCR_CONFIG,
+        "ocr_model": f"PP-OCR{OCR_VERSION}-{OCR_MODEL}",
+        "det_thresh": OCR_DET_THRESH,
+        "box_thresh": OCR_BOX_THRESH,
+        "match": b.match,
+        "min_ratio": OCR_MIN_RATIO,
+        "from_raw": b.from_raw,
+        "raw": _file_id(raw) if raw is not None and raw.exists() else None,
+    }
+
+
+# keys whose change leaves the OCR cache valid: only the matching step has to run again
+_MATCH_ONLY_KEYS = {"match", "min_ratio"}
+
+
+def baseline_meta_path(pred: Path) -> Path:
+    return pred.with_suffix(".meta.json")
+
+
+def check_baseline_meta(pred: Path, want: dict[str, Any]) -> tuple[bool, list[str], str]:
+    """(ok, differing keys, reason): the baseline file next to its metadata must have been made with ``want``."""
+    mp = baseline_meta_path(pred)
+    if not mp.exists():
+        return False, list(want), "no metadata file (made with unknown settings)"
+    try:
+        have = json.loads(mp.read_text())
+    except json.JSONDecodeError:
+        return False, list(want), "unreadable metadata file"
+    diff = _diff_keys(want, have)
+    return (not diff), diff, ("settings differ: " + ", ".join(f"{k} {have.get(k)!r} -> {want[k]!r}" for k in diff)) if diff else ""
+
+
+def write_baseline_meta(pred: Path, want: dict[str, Any], **extra: Any) -> None:
+    meta = {**want, **extra, "created": datetime.now().isoformat(timespec="seconds")}
+    baseline_meta_path(pred).write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n")
+
+
+def archive_stale(pred: Path, with_raw: bool) -> None:
+    """Move a stale baseline aside (``.stale-<time>`` suffix) instead of overwriting it; the raw OCR cache only when asked."""
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    names = [pred, pred.with_suffix(".timing.json"), baseline_meta_path(pred)]
+    if with_raw:
+        names.append(pred.with_suffix(f".ocr_raw_{OCR_CONFIG}.jsonl"))
+    for p in names:
+        if p.exists():
+            q = p.with_name(p.name + f".stale-{stamp}")
+            p.rename(q)
+            log.warning("moved stale baseline file %s -> %s", p, q.name)
+
+
 def ensure_baseline(
     b: BaselineSpec,
     spec: SetSpec,
     base_dir: Path,
     limit: int | None,
     threads: int,
-    allow_generate: bool,
+    allow_ocr: bool,
     force: bool,
-) -> Path | None:
-    """Prediction file of baseline ``b`` on ``spec`` or None (not available, reason logged)."""
+    ocr_gpu: bool = False,
+) -> tuple[Path | None, str]:
+    """(prediction file of baseline ``b`` on ``spec`` or None, note for the report).
+
+    ``allow_ocr`` is the one switch for really running the OCR: a baseline that needs an OCR run (no usable cache) is not
+    produced without it. A ``from_raw`` baseline never runs OCR (matching on a cache that has to exist and cover every
+    image). Every OCR run gets the script's device / thread options. Generated baselines are reused only when the
+    metadata next to them equals ``baseline_want``; otherwise they are rebuilt (stale files are moved aside) or, when that
+    needs an OCR run that is not allowed, reported as stale."""
     root = _abs(spec.root)
     expected = expected_pairs(root, limit)
     if b.pred:
@@ -296,39 +410,80 @@ def ensure_baseline(
         else:
             ok = is_complete(p, expected)
         if ok:
-            return p
+            return p, ""
         log.warning("[%s] baseline %s: %s missing or incomplete", spec.name, b.name, p)
-        return None
+        return None, f"prediction file {p} missing or incomplete"
     if not b.generate:
-        return None
+        return None, "no prediction available (not run)"
+    raw_path = _abs(b.from_raw) if b.from_raw else None
+    if raw_path is not None:
+        if not raw_path.exists():
+            msg = f"OCR cache {b.from_raw} not found; baseline not built (this tool never runs OCR for a cache-based baseline)"
+            log.error("[%s] baseline %s: %s", spec.name, b.name, msg)
+            return None, msg
+        from qts.eval.baseline_ocr import read_raw
+
+        missing_imgs = {i for i, _ in expected} - set(read_raw(raw_path))
+        if missing_imgs:
+            msg = f"OCR cache {b.from_raw} lacks {len(missing_imgs)} of the set's frames (e.g. {min(missing_imgs)}); baseline not built"
+            log.error("[%s] baseline %s: %s", spec.name, b.name, msg)
+            return None, msg
+    want = baseline_want(b)
     full_expected = expected_pairs(root, None)
     full = base_dir / spec.name / f"{b.name}.jsonl"
-    if not force and is_complete(full, full_expected):
-        return full
-    if not allow_generate:
-        log.warning("[%s] baseline %s not generated yet (--no-baseline-gen)", spec.name, b.name)
-        return None
     target = full if limit is None else base_dir.parent / f"baselines_limit{limit}" / spec.name / f"{b.name}.jsonl"
-    if limit is not None and not force and is_complete(target, expected):
-        return target
+    cands = [(full, full_expected)] + ([(target, expected)] if limit is not None else [])
+    stale: list[tuple[Path, list[str], str]] = []
+    if not force:
+        for cand, exp in cands:
+            if not is_complete(cand, exp):
+                continue
+            ok, diff, why = check_baseline_meta(cand, want)
+            if ok:
+                log.info("[%s] baseline %s: reuse %s", spec.name, b.name, cand)
+                return cand, ""
+            log.warning("[%s] baseline %s: existing %s is stale: %s", spec.name, b.name, cand, why)
+            stale.append((cand, diff, why))
+    # a rebuild from the existing OCR cache (match setting changed only) needs no OCR; anything else does
+    own_raw = target.with_suffix(f".ocr_raw_{OCR_CONFIG}.jsonl")
+    cache_ok = bool(stale) and not force and all(c == target and set(d) <= _MATCH_ONLY_KEYS for c, d, _ in stale) and own_raw.exists()
+    needs_ocr = raw_path is None and not cache_ok
+    if needs_ocr and not allow_ocr:
+        if stale:
+            why = stale[0][2]
+            msg = f"baseline stale ({why}), not rerun (OCR is switched off for this set: --no-baseline-gen or not in --baseline-sets)"
+        else:
+            msg = "not generated yet and OCR is switched off for this set (--no-baseline-gen, or not in --baseline-sets)"
+        log.warning("[%s] baseline %s: %s", spec.name, b.name, msg)
+        return None, msg
+    if stale or force:
+        archive_stale(target, with_raw=needs_ocr)
     from qts.eval.cli import main as eval_main
 
-    argv = ["ocr-baseline", "--eval", str(root), "--out", str(target), "--config", "orig", "--match", b.match]
-    if b.from_raw:
-        argv += ["--raw", str(_abs(b.from_raw))]
-    else:
-        argv += ["--cpu", "--threads", str(threads)]
+    argv = [
+        "ocr-baseline", "--eval", str(root), "--out", str(target),
+        "--config", OCR_CONFIG, "--match", b.match, "--min-ratio", str(OCR_MIN_RATIO),
+        "--ocr-version", OCR_VERSION, "--ocr-model", OCR_MODEL,
+        "--det-thresh", str(OCR_DET_THRESH), "--box-thresh", str(OCR_BOX_THRESH),
+        "--threads", str(threads),
+    ]  # fmt: skip
+    if not ocr_gpu:
+        argv.append("--cpu")
+    if raw_path is not None:
+        argv += ["--raw", str(raw_path)]
     if limit is not None:
         argv += ["--limit", str(limit)]
-    if force and not b.from_raw:
-        argv += ["--rerun"]
-    log.info("[%s] generating baseline %s: %s", spec.name, b.name, " ".join(argv))
+    log.info("[%s] %s baseline %s: %s", spec.name, "running OCR for" if needs_ocr else "rebuilding (no OCR)", b.name, " ".join(argv))
     t0 = time.time()
     eval_main(argv)
     log.info("[%s] baseline %s done in %.1f min", spec.name, b.name, (time.time() - t0) / 60)
     if not is_complete(target, expected):
         raise RuntimeError(f"baseline prediction {target} incomplete")
-    return target
+    write_baseline_meta(
+        target, want, limit=limit, ocr_ran=needs_ocr, ocr_device=("gpu" if ocr_gpu else "cpu") if needs_ocr else None,
+        ocr_threads=threads if needs_ocr else None, argv=argv,
+    )  # fmt: skip
+    return target, ""
 
 
 # ------------------------------------------------------------------------------------------------ metrics extraction
@@ -610,7 +765,7 @@ def build_report(
         f"- checkpoint `{args['ckpt']}` (step {model_cfg.get('step')}, {model_cfg.get('weights')} weights), generated {datetime.now():%Y-%m-%d %H:%M}"
     )
     L.append(
-        f"- device `{args['device']}`, CPU threads {args['threads']}, input scales {model_cfg.get('scales')}, "
+        f"- device `{args['device']}`, amp {'on' if model_cfg.get('amp') else 'off'}, CPU threads {args['threads']}, input scales {model_cfg.get('scales')}, "
         f"decode `bin_thr={model_cfg.get('decode', {}).get('bin_thr')} min_score={model_cfg.get('decode', {}).get('min_score')}` "
         f"(from {model_cfg.get('config_source')})"
         + (f", **limit {args['limit']} frames per set (smoke run, not a final number)**" if args.get("limit") else "")
@@ -664,6 +819,8 @@ def build_report(
         "encoding of strings not seen before); not the 1-query deployment figure. Per-set backbone / per-query split: "
         "`summary.json` -> `sets.<set>.meta.summary`."
     )
+    L.append("")
+    L.append(f"Timing basis: {TIMING_BASIS}. The warm-up frame's query strings are encoded before timing starts.")
     L.append("")
     L.append("## 4. Against the OCR-pipeline baselines (same scorer, same tau, same query set)")
     L.append("")
@@ -754,14 +911,12 @@ def evaluate_set(
     if a.no_baselines:
         return res
     base_dir = _abs(a.baseline_dir)
+    allow_ocr = (not a.no_baseline_gen) and spec.name in ocr_sets(a)
     for b in spec.baselines:
         try:
-            if b.generate and b.from_raw is None and spec.name in a.skip_baseline_gen:
-                res.baseline_notes[b.name] = "not run (OCR on the CPU is too slow for this set; use --baseline-sets to include it)"
-                continue
-            bp = ensure_baseline(b, spec, base_dir, limit, a.threads, not a.no_baseline_gen, a.force_baselines)
+            bp, note = ensure_baseline(b, spec, base_dir, limit, a.threads, allow_ocr, a.force_baselines, a.ocr_gpu)
             if bp is None:
-                res.baseline_notes[b.name] = "no prediction available (not run)"
+                res.baseline_notes[b.name] = note or "no prediction available (not run)"
                 continue
             brep = score_pred(spec, bp, b.name, out_dir, a.thr, limit, only_predicted=b.only_predicted_queries)
             entry: dict[str, Any] = {
@@ -771,6 +926,8 @@ def evaluate_set(
                 "pred": str(bp),
                 "only_predicted_queries": b.only_predicted_queries,
             }
+            if baseline_meta_path(bp).exists():
+                entry["meta"] = json.loads(baseline_meta_path(bp).read_text())
             tj = bp.with_suffix(".timing.json")
             if tj.exists():
                 t = json.loads(tj.read_text())
@@ -808,7 +965,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-ema", action="store_true", help="raw weights instead of the EMA")
     ap.add_argument("--no-baselines", action="store_true", help="model only")
     ap.add_argument("--no-baseline-gen", action="store_true", help="use existing baseline predictions only, never run OCR")
-    ap.add_argument("--force-baselines", action="store_true", help="regenerate the generated baselines (re-runs the OCR)")
+    ap.add_argument("--force-baselines", action="store_true", help="regenerate the generated baselines (re-runs the OCR where one is allowed; the old files are moved aside, not deleted)")
+    ap.add_argument("--ocr-gpu", action="store_true", help="let the OCR worker use the GPU (default: the OCR always runs on the CPU with --threads)")
     ap.add_argument(
         "--baseline-sets",
         default="",
@@ -820,6 +978,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 DEFAULT_OCR_SETS = ("ksp_subs",)  # sets where running the OCR on the CPU is acceptable; others report "baseline not run"
+
+
+def ocr_sets(a: argparse.Namespace) -> set[str]:
+    """Sets whose baseline may be produced by really running the OCR."""
+    return set(DEFAULT_OCR_SETS) | {s.strip() for s in a.baseline_sets.split(",") if s.strip()}
 
 
 def run(a: argparse.Namespace, runner: Any | None = None) -> int:
@@ -836,8 +999,9 @@ def run(a: argparse.Namespace, runner: Any | None = None) -> int:
     unknown = [n for n in names if n not in SET_BY_NAME]
     if unknown:
         raise SystemExit(f"unknown set(s) {unknown}; choose from {list(SET_BY_NAME)}")
-    ocr_sets = set(DEFAULT_OCR_SETS) | {s.strip() for s in a.baseline_sets.split(",") if s.strip()}
-    a.skip_baseline_gen = {s.name for s in SETS if any(b.generate and not b.from_raw for b in s.baselines)} - ocr_sets
+    bad = sorted({x.strip() for x in a.baseline_sets.split(",") if x.strip()} - set(SET_BY_NAME))
+    if bad:
+        raise SystemExit(f"unknown set(s) in --baseline-sets: {bad}; choose from {list(SET_BY_NAME)}")
     log.info("final eval %s: ckpt=%s device=%s threads=%d limit=%s sets=%s", a.name, a.ckpt, a.device, a.threads, a.limit or "all", names)
     ckpt = _abs(a.ckpt)
     if runner is None:
@@ -848,7 +1012,7 @@ def run(a: argparse.Namespace, runner: Any | None = None) -> int:
     ckpt_id = _ckpt_id(ckpt)
     t0 = time.time()
     results = [evaluate_set(SET_BY_NAME[n], runner, ckpt_id, a, out_dir, a.name) for n in names]
-    args_d = {"ckpt": a.ckpt, "device": a.device, "threads": a.threads, "limit": a.limit or None}
+    args_d = {"ckpt": a.ckpt, "device": a.device, "threads": a.threads, "limit": a.limit or None, "ocr_device": "gpu" if a.ocr_gpu else "cpu"}
     md = build_report(a.name, args_d, runner.config(), results, a.thr)
     (out_dir / "report.md").write_text(md, encoding="utf-8")
     summary = {
@@ -857,6 +1021,7 @@ def run(a: argparse.Namespace, runner: Any | None = None) -> int:
         "args": args_d,
         "tau": a.thr,
         "model": runner.config(),
+        "timing_basis": TIMING_BASIS,
         "hard_line": [{"key": k, "label": lab, "cmp": c, "thr": t} for k, lab, c, t in HARD_LINE],
         "sets": {
             r.spec.name: {
