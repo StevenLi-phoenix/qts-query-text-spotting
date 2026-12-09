@@ -2,6 +2,9 @@
 
 English · [中文](README.zh-CN.md) · Weights: [Hugging Face](https://huggingface.co/Steven10429/qts-query-text-spotting)
 
+<p align="center"><img src="docs/assets/hero_ksp.gif" width="560" alt="Top: an animated English subtitle; bottom: QTS tracks it frame by frame and replaces it with the Chinese translation"></p>
+<p align="center"><sub>Query <code>Bill's Mun Rocket</code> → tracked corners → translation pasted in place. Footage: Kerbas, "Can you Beat KSP Science Mode in 10 Kerbal Days?" (YouTube).</sub></p>
+
 QTS (query-conditioned text spotting) is one end-to-end network: give it a video frame and a string, and it returns
 every place that string appears on screen as a four-corner box with a score. A tracker turns the boxes into per-frame
 polygons that follow the text, so you can mask exactly that text, or paste a translation on top of an animated subtitle
