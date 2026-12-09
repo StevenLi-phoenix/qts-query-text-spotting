@@ -8,6 +8,8 @@ the data on disk).
 
 from __future__ import annotations
 
+import dataclasses
+
 import logging
 import time
 from typing import Any
@@ -28,9 +30,16 @@ log = logging.getLogger(__name__)
 
 
 class SynthGenerator:
-    def __init__(self, cfg: SynthConfig | None = None, split: str = "train") -> None:
+    def __init__(self, cfg: SynthConfig | dict | None = None, split: str = "train") -> None:
         if split not in ("train", "heldout"):
             raise ValueError(f"split must be 'train' or 'heldout', got {split!r}")
+        if isinstance(cfg, dict):  # overrides from a training config file; dict-valued fields are merged key by key
+            base = SynthConfig()
+            over = {k: ({**getattr(base, k), **v} if isinstance(v, dict) and isinstance(getattr(base, k), dict) else v) for k, v in cfg.items()}
+            unknown = [k for k in over if not hasattr(base, k)]
+            if unknown:
+                raise ValueError(f"unknown SynthConfig fields: {unknown}")
+            cfg = dataclasses.replace(base, **over)
         self.cfg = cfg or SynthConfig()
         self.split = split
         self._bank: FontBank | None = None

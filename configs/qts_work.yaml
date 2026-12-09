@@ -102,7 +102,12 @@ data:
   query_sampler_kwargs:
     fuzzy_min_len: 6
     multi_edit_frac: 0.5
-  generator_cfg: null
+  # more rotated captions for the last 40k steps (defaults rot90 0.05, rot 0.08): the boxes of the one vertical label of
+  # ksp_subs ("MUN", 78 px, rotated 90 deg) grew loose from step 100k on (box area 0.88 -> 0.67 inside the text)
+  generator_cfg:
+    caption_probs:
+      rot90: 0.15
+      rot: 0.12
   split: train
   root: ''
   resample_queries: true
