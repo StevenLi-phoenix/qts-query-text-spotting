@@ -795,7 +795,7 @@ class Data(Scene):
         kit.text(c, "0", gx0 - 14, ey0 + eh + 5, kit.font("mono", 14), DIM, da, align="r")
         kit.text(c, "1", gx0 - 14, ey0 + 5, kit.font("mono", 14), DIM, da, align="r")
         # stat tiles
-        tiles = [("180,000", x.L("steps", "步")), (x.L("5.6 M", "560 万"), x.L("parameters", "参数")),
+        tiles = [("180,000", x.L("steps", "步")), (x.L("5.6 M", "560"), x.L("parameters", "万参数")),
                  ("0", x.L("pretrained weights", "预训练权重")), ("100 %", x.L("synthetic training data", "合成训练数据"))]
         for k, (n, s) in enumerate(tiles):
             tk = self.t_train + 0.6 + 0.35 * k
