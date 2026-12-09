@@ -6,6 +6,10 @@
     # replace a string by another one: same position, size, angle and perspective as the tracked quad
     python -m qts.apply replace --video in.mp4 --pred dets.jsonl --out out.mp4 --replace "Bill's Mun Rocket=比尔的登月火箭"
 
+    # the polygons the two commands above would draw, without rendering (tracking + post-processing are identical);
+    # --eval-root/--eval-pred turn them into a prediction file of an eval set for `python -m qts.eval score`
+    python -m qts.apply export --video in.mp4 --pred dets.jsonl --save-traces traces.jsonl [--eval-root data/eval/X --eval-pred pred.jsonl]
+
 The pipeline is: prediction JSONL -> ``qts.track`` (association + post-processing; ``--no-track`` skips it and renders
 the raw detections) -> per-frame quads -> streaming decode / draw / encode (libx264, CRF) -> mux the original audio.
 Quads are filled as polygons (not bounding boxes); the replacement text is rendered upright on a canvas and warped
@@ -51,8 +55,11 @@ from qts.track import (
     quad_hw,
     read_sequences,
     run_tracker,
+    scale_post_config,
     traces_to_frames,
 )
+from qts.io import detection_to_dict, read_index
+from qts.types import Detection
 from qts.video import iter_frames, list_frame_times, probe
 
 log = logging.getLogger(__name__)
@@ -374,6 +381,9 @@ def build_traces(
     clock = Clock(times, observed, cut)
     frames = [(j, float(times[j]), bool(cut[j]), per_frame.get(j, {})) for j in range(n) if observed[j]]
     tracks = run_tracker(frames, tcfg)
+    if pcfg is not None:  # margin_px is defined for 720-row frames; the quads are in source pixels
+        pcfg = scale_post_config(pcfg, float(info.height))
+        log.info("frame height %d -> margin_px %.2f px", info.height, pcfg.margin_px)
     traces = postprocess(tracks, clock, pcfg) if pcfg is not None else postprocess(
         tracks, clock, PostConfig(suppress=False, fill=False, smooth=False, head_extend=0, tail_extend=0, margin_h=0, margin_w=0, margin_px=0, margin_motion=0)
     )
@@ -509,11 +519,11 @@ def parse_mapping(items: Sequence[str]) -> dict[str, str]:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("mask", "replace"):
-        s = sub.add_parser(name)
+    for name in ("mask", "replace", "export"):
+        s = sub.add_parser(name, help="write the final per-frame polygons (and an eval-set prediction file) without rendering" if name == "export" else None)
         s.add_argument("--video", required=True)
         s.add_argument("--pred", required=True, help="detection JSONL (qts.video output or any detector in qts.io format)")
-        s.add_argument("--out", required=True)
+        s.add_argument("--out", required=name != "export", help="output video" if name != "export" else argparse.SUPPRESS)
         s.add_argument("--index", default=None, help="eval-set root / index.jsonl that gives the time of each image (for JSONLs without pts)")
         s.add_argument("--start", type=float, default=0.0)
         s.add_argument("--end", type=float, default=None)
@@ -521,13 +531,19 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--no-track", action="store_true", help="render the raw detections: no association (every box is its own track), no post-processing")
         s.add_argument("--no-post", action="store_true", help="track but skip interpolation / smoothing / extension / margin")
         s.add_argument("--set", action="append", default=[], metavar="GROUP.FIELD=VALUE", help="tracker.* / post.* overrides")
+        s.add_argument("--save-traces", default=None, help="write the post-processed per-frame quads here (JSONL)")
+        if name == "export":
+            s.add_argument("--eval-root", default=None, help="eval-set root: also write the polygons as a prediction JSONL of its images (--eval-pred)")
+            s.add_argument("--eval-scale", type=float, default=1.0, help="multiply the quads by this when writing --eval-pred (1080p source vs a 720p eval set: 0.6667)")
+            s.add_argument("--eval-clip", default=None, help="only the images of this eval-set clip")
+            s.add_argument("--eval-pred", default=None, help="prediction JSONL for `python -m qts.eval score --eval EVAL_ROOT` (final polygons, margin included)")
+            continue
         s.add_argument("--crf", type=int, default=EncodeConfig.crf)
         s.add_argument("--preset", default=EncodeConfig.preset)
         s.add_argument("--codec", default=EncodeConfig.codec)
         s.add_argument("--audio", choices=["copy", "aac", "none"], default="copy")
         s.add_argument("--enc-threads", type=int, default=EncodeConfig.threads)
         s.add_argument("--debug", action="store_true", help="draw the quads and track ids on top")
-        s.add_argument("--save-traces", default=None, help="write the post-processed per-frame quads here (JSONL)")
         if name == "mask":
             s.add_argument("--style", choices=["mosaic", "blur", "fill"], default="mosaic")
             s.add_argument("--block", type=float, default=MaskStyle.block, help="mosaic cell / text height")
@@ -557,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     tcfg, pcfg = configs_from_args(a.set)
+    if a.cmd == "export":
+        return export_main(a, tcfg, pcfg)
     rc = RenderConfig(kind=a.cmd, debug=a.debug)
     queries: list[str] | None = list(a.query) if a.query else None
     if a.cmd == "mask":
@@ -580,6 +598,72 @@ def main(argv: list[str] | None = None) -> int:
     stats = render_video(Path(a.video), Path(a.out), traces, clock, rc, enc, a.start, a.end)
     stats["track_s"] = round(t_track, 2)
     log.info("wrote %s: %s", a.out, stats)
+    return 0
+
+
+def first_frame_queries(pred: Path) -> list[str]:
+    """Queries of a detection JSONL, read from the lines of its first frame (qts.video writes every query for every frame)."""
+    import json
+
+    qs: list[str] = []
+    img = None
+    with pred.open(encoding="utf-8") as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            d = json.loads(ln)
+            if img is None:
+                img = d["image"]
+            elif d["image"] != img:
+                break
+            qs.append(d["query"])
+    return qs
+
+
+def write_eval_pred(
+    path: Path, index_root: Path, traces: Sequence[Trace], clock: Clock, queries: Sequence[str], margin: bool = True, scale: float = 1.0, clip: str | None = None
+) -> dict[str, int]:
+    """The final per-frame polygons (what ``mask`` fills) as a prediction JSONL of an eval set: one line per (image, query),
+    the image matched to the video frame by its decoded time ``t`` (else ``frame``). Scores: the track score of that frame.
+    ``scale`` multiplies the quads (eval-set coordinates vs source pixels, e.g. 1/1.5 for a 1080p source and a 720p eval set);
+    ``clip`` keeps only the images of that eval-set clip (the video range is one clip)."""
+    import json
+
+    items = [it for it in read_index(index_root) if clip is None or it.clip == clip]
+    per = traces_to_frames(traces, clock.n, margin)
+    tol = 0.5 * clock.dt()
+    n_lines = n_unmatched = 0
+    with path.open("w", encoding="utf-8") as f:
+        for it in items:
+            if it.t >= 0:
+                j = int(np.argmin(np.abs(clock.t - it.t)))
+                if abs(clock.t[j] - it.t) > tol:
+                    j = -1
+            else:
+                j = it.frame if 0 <= it.frame < clock.n else -1
+            if j < 0:
+                n_unmatched += 1
+            for q in queries:
+                dets = [] if j < 0 else [Detection(quad=np.asarray(qd, np.float32) * scale, score=sc, track_id=tc.id) for tc, qd, sc, _k in per[j] if tc.query == q]
+                f.write(json.dumps({"image": it.image, "query": q, "dets": [detection_to_dict(d) for d in dets]}, ensure_ascii=False) + "\n")
+                n_lines += 1
+    log.info("eval prediction %s: %d items, %d lines, %d items without a video frame", path, len(items), n_lines, n_unmatched)
+    return {"items": len(items), "lines": n_lines, "unmatched": n_unmatched}
+
+
+def export_main(a: argparse.Namespace, tcfg: TrackerConfig, pcfg: PostConfig) -> int:
+    """Tracking + post-processing exactly as ``mask`` / ``replace`` run them, then write the polygons instead of rendering."""
+    queries: list[str] | None = list(a.query) if a.query else None
+    if a.no_track:
+        tcfg = dataclasses.replace(tcfg, max_gap=-1)
+    traces, clock = build_traces(Path(a.pred), Path(a.video), a.start, a.end, Path(a.index) if a.index else None, queries, tcfg, None if (a.no_post or a.no_track) else pcfg)
+    if a.save_traces:
+        save_traces(Path(a.save_traces), traces, clock)
+    if a.eval_pred:
+        if not a.eval_root:
+            raise SystemExit("--eval-pred needs --eval-root")
+        qs = queries or first_frame_queries(Path(a.pred))
+        write_eval_pred(Path(a.eval_pred), Path(a.eval_root), traces, clock, qs, scale=a.eval_scale, clip=a.eval_clip)
     return 0
 
 

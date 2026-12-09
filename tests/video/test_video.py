@@ -296,7 +296,7 @@ def test_track_scales_margin_px_with_the_source_height(tmp_path: Path) -> None:
         p = tmp_path / f"p{h}.jsonl"
         p.write_text("\n".join(line(i, h) for i in range(6)) + "\n")
         (seq,) = read_sequences(p)
-        traces, _, _ = track_sequence(seq, TrackerConfig(), PostConfig(margin_h=0, margin_w=0, margin_motion=0))
+        traces, _, _ = track_sequence(seq, TrackerConfig(), PostConfig(margin_h=0, margin_w=0, margin_motion=0, margin_px=2.0))
         mq, q = traces[0].mquads[2], traces[0].quads[2]
         sizes[h] = float(q[0, 1] - mq[0, 1])  # margin above the quad
-    assert sizes[720] == pytest.approx(1.0, abs=1e-3) and sizes[1080] == pytest.approx(1.5, abs=1e-3)
+    assert sizes[720] == pytest.approx(2.0, abs=1e-3) and sizes[1080] == pytest.approx(3.0, abs=1e-3)

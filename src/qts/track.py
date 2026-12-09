@@ -133,7 +133,7 @@ class TrackerConfig:
     Defaults were tuned on the synthetic trajectories of ``tests/video/bench_track.py`` (see the report).
     """
 
-    high_score: float = 0.5  # detections >= this start tracks and are matched first
+    high_score: float = 0.4  # detections >= this start tracks and are matched first (final weights: real hard instances sit at 0.4-0.5, scenery false hits start at 0.3)
     low_score: float = 0.15  # detections in [low, high) may only extend existing tracks (2nd pass)
     gate_dist: float = 1.5  # max mean corner distance (predicted track quad vs det) / sqrt(w*h)
     gate_dist_low: float = 0.5  # same gate for the low-score pass
@@ -147,6 +147,12 @@ class TrackerConfig:
     w_size: float = 0.5
     cut_thr: float = 1.0  # a frame whose ``cut`` score >= this ends every track (video.py writes the score)
     cut_keep_iou: float = 0.0  # >0: after a cut a track whose last quad has IoU >= this with a detection continues (static HUD)
+    # Several queries in one run: two detections of DIFFERENT queries on the same text (quad IoU >= xq_iou) are one
+    # occurrence read two ways (a near-miss subtitle scores 0.5-0.9 on the neighbour's text, the real string ~0.97):
+    # the lower score is dropped when the higher one wins by at least xq_margin (0.05 keeps both when they are within noise
+    # of each other, e.g. two queries that really are on the same line). xq_iou <= 0 switches it off.
+    xq_iou: float = 0.5
+    xq_margin: float = 0.05
 
 
 @dataclass
@@ -380,6 +386,25 @@ class Trace:
         return self.quads[i], float(self.score[i]), int(self.kind[i])
 
 
+def arbitrate_queries(per_q: dict[str, list[TrackDet]], iou: float, margin: float) -> dict[str, list[TrackDet]]:
+    """Cross-query arbitration (see ``TrackerConfig.xq_*``): drop a detection when a detection of another query with a score higher by
+    >= ``margin`` sits on the same text (quad IoU >= ``iou``)."""
+    if iou <= 0 or len(per_q) < 2:
+        return per_q
+    flat = [(q, i, d) for q, ds in per_q.items() for i, d in enumerate(ds)]
+    dead: set[tuple[str, int]] = set()
+    for qa, ia, da in flat:
+        for qb, _ib, db in flat:
+            if qa == qb or db.score - da.score < margin:
+                continue
+            if quad_iou(da.quad, db.quad) >= iou:
+                dead.add((qa, ia))
+                break
+    if not dead:
+        return per_q
+    return {q: [d for i, d in enumerate(ds) if (q, i) not in dead] for q, ds in per_q.items()}
+
+
 def run_tracker(
     frames: Sequence[tuple[int, float, bool, dict[str, list[TrackDet]]]], cfg: TrackerConfig
 ) -> dict[str, list[Track]]:
@@ -387,6 +412,7 @@ def run_tracker(
     counter = iter(range(10**9))
     trackers: dict[str, QueryTracker] = {}
     for idx, t, cut, per_q in frames:
+        per_q = arbitrate_queries(per_q, cfg.xq_iou, cfg.xq_margin)
         for q in set(per_q) | set(trackers):  # trackers of queries absent from this frame still age
             trk = trackers.get(q)
             if trk is None:
@@ -424,11 +450,18 @@ class PostConfig:
     tail_extend: int = 2  # ... and after its last (3+ adds < 0.2 pt coverage for 20% more stray frames)
     extend_decay: float = 0.8  # per-frame decay of the extrapolated velocity
 
-    margin_h: float = 0.10  # safety margin above/below, fraction of text height
-    margin_w: float = 0.10  # at both ends along reading direction, fraction of text height
-    margin_px: float = 1.0  # absolute extra margin in px, for a 720-row frame: scaled by frame height / REF_H when the size is known
+    margin_h: float = 0.05  # safety margin above/below, fraction of text height (large subtitles: box error grows with the text)
+    margin_w: float = 0.05  # at both ends along reading direction, fraction of text height
+    margin_px: float = 1.5  # absolute extra margin in px (small text: box error is ~1-2 px whatever the size), for a 720-row frame: scaled by frame height / REF_H
     margin_motion: float = 0.5  # extra margin = this * per-frame displacement (motion blur, timing error), per side ...
     margin_motion_cap: float = 0.3  # ... but at most this fraction of the text height
+
+
+def scale_post_config(cfg: PostConfig, frame_h: float) -> PostConfig:
+    """``margin_px`` is tuned for 720-row frames: keep it the same fraction of the frame at any height."""
+    if not cfg.margin_px or frame_h <= 0:
+        return cfg
+    return dataclasses.replace(cfg, margin_px=cfg.margin_px * frame_h / REF_H)
 
 
 def _local_poly(t: np.ndarray, y: np.ndarray, wt: np.ndarray, hw: np.ndarray) -> np.ndarray:
@@ -775,12 +808,11 @@ def track_sequence(
     seq: Sequence_, tcfg: TrackerConfig, pcfg: PostConfig | None, clock: Clock | None = None
 ) -> tuple[list[Trace], dict[str, list[Track]], Clock]:
     clock = clock or sequence_clock(seq, tcfg.cut_thr)
-    if pcfg is not None and pcfg.margin_px:  # absolute px margin is tuned for 720-row frames: keep it the same fraction of the frame
+    if pcfg is not None:
         hs = [r.size[1] for r in seq.frames if r.size]
         if hs:
-            k = float(np.median(hs)) / REF_H
-            pcfg = dataclasses.replace(pcfg, margin_px=pcfg.margin_px * k)
-            log.info("sequence %s: frame height %d -> margin_px %.2f px (x%.3f)", seq.name, int(np.median(hs)), pcfg.margin_px, k)
+            pcfg = scale_post_config(pcfg, float(np.median(hs)))
+            log.info("sequence %s: frame height %d -> margin_px %.2f px", seq.name, int(np.median(hs)), pcfg.margin_px)
     frames = []
     for i, r in enumerate(seq.frames):
         per_q = {q: [TrackDet(np.asarray(d.quad, np.float32), d.score) for d in ds] for q, ds in r.dets.items()}

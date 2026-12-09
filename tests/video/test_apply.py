@@ -199,3 +199,58 @@ def test_any_detector_jsonl_without_pts_is_read_through_the_eval_index() -> None
     assert info["lines"] == sum(1 for _ in pred.open())
     rows = [json.loads(x) for x in out.read_text().splitlines()]
     assert any(d["track_id"] >= 0 for r in rows for d in r["dets"])
+
+
+def test_apply_scales_margin_px_with_the_video_height_like_qts_track(tmp_path: Path) -> None:
+    """qts.apply used the 720-row px margin on any source height (a 1080p video got 2/3 of what qts.track gives it)."""
+    v = tmp_path / "v.mp4"
+    make_video(v, n=8, cut_at=None, audio=False)  # 160 x 96
+    times = list_frame_times(v)
+    pred = tmp_path / "p.jsonl"
+    _jsonl(pred, list(times), lambda i: np.array([[20, 30], [90, 30], [90, 50], [20, 50]], np.float32))
+    traces, _ = build_traces(pred, v, 0.0, None, None, None, TrackerConfig(), PostConfig(margin_h=0, margin_w=0, margin_motion=0, margin_px=6.0))
+    assert float(traces[0].quads[3][0, 1] - traces[0].mquads[3][0, 1]) == pytest.approx(6.0 * 96 / 720, abs=1e-3)
+
+
+def test_export_writes_the_final_polygons_and_an_eval_set_prediction_without_rendering(tmp_path: Path) -> None:
+    v = tmp_path / "e.mp4"
+    make_video(v, n=20, cut_at=None, audio=False)
+    times = list_frame_times(v)
+    pred = tmp_path / "p.jsonl"
+    quad = lambda i: np.array([[5 + 3 * i, 30], [25 + 3 * i, 30], [25 + 3 * i, 50], [5 + 3 * i, 50]], np.float32)  # noqa: E731
+    _jsonl(pred, list(times), quad)
+    root = tmp_path / "ev"
+    root.mkdir()
+    # two eval images that sit on video frames 4 and 9 (t given), one on no frame (t far outside the video)
+    rows = [{"image": f"frames/{i}.png", "clip": "c", "frame": i, "t": float(t), "queries": [{"text": "q", "spans": [], "ignore_spans": [], "neg_kind": None}], "ignore": [], "meta": {}} for i, t in ((4, times[4]), (9, times[9]), (99, times[-1] + 50))]
+    (root / "index.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out_t, out_p = tmp_path / "traces.jsonl", tmp_path / "evalpred.jsonl"
+    rc = main(["export", "--video", str(v), "--pred", str(pred), "--save-traces", str(out_t), "--eval-root", str(root), "--eval-pred", str(out_p), "--eval-scale", "0.5"])
+    assert rc == 0 and not list(tmp_path.glob("*.mp4.tmp"))
+    tr = [json.loads(x) for x in out_t.read_text().splitlines()]
+    assert len(tr) == 20 and all(r["items"] for r in tr)
+    ep = {json.loads(x)["image"]: json.loads(x) for x in out_p.read_text().splitlines()}
+    assert len(ep) == 3 and not ep["frames/99.png"]["dets"]
+    # the exported polygon is the margin quad of the trace, in eval coordinates (x0.5)
+    got = np.array(ep["frames/4.png"]["dets"][0]["quad"])
+    np.testing.assert_allclose(got, np.array(tr[4]["items"][0]["quad"]) * 0.5, atol=0.02)
+    assert got[1, 0] - got[0, 0] > 0.5 * 20  # margin included: wider than the 20 px box scaled by 0.5
+
+
+def test_cross_query_arbitration_keeps_the_stronger_reading_of_the_same_text() -> None:
+    from qts.track import TrackDet, arbitrate_queries
+
+    q = np.array([[10, 10], [110, 10], [110, 30], [10, 30]], np.float32)
+    far = q + [300, 0]
+    per = {
+        "Bill's Mun Rocket": [TrackDet(q, 0.96)],
+        "Bob's Mun rocket": [TrackDet(q + [1, 0], 0.55), TrackDet(far, 0.55)],  # the neighbour string reads the same text weakly; the second is elsewhere
+        "Bill": [TrackDet(q[:, :] * [0.3, 1], 0.9)],  # a prefix of the line (low IoU): both stay
+    }
+    out = arbitrate_queries(per, iou=0.5, margin=0.05)
+    assert len(out["Bill's Mun Rocket"]) == 1 and len(out["Bill"]) == 1
+    assert [round(float(d.quad[0, 0])) for d in out["Bob's Mun rocket"]] == [310]
+    # two queries that both really match (scores within the margin) are both kept; 0 switches it off
+    both = {"a": [TrackDet(q, 0.95)], "b": [TrackDet(q, 0.93)]}
+    assert all(len(v) == 1 for v in arbitrate_queries(both, 0.5, 0.05).values())
+    assert arbitrate_queries(per, 0.0, 0.05) is per
