@@ -5,6 +5,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Added
+- Core ML runtime for a fixed query list (`qts.coreml_runtime`): `MultiQueryGraph` runs the frame encoder once and every query head on the Neural Engine; graphs cached by checkpoint, query list and size.
+- `python -m qts.spot`: windows of a video in, final per-frame polygons out (schema `qts.spot/1`), Core ML or PyTorch backend with automatic fallback.
+- Mac runtime installer `deploy/mac/install.sh` (pinned torch 2.7.0 / coremltools 9.0 / numpy 2.2.6, weights and glyph fonts from Hugging Face, sha256-checked) and `QTS_FONT_ROOT` for hosts without the Debian font paths.
 - Project skeleton (`qts` package, uv env), shared data contracts (`src/qts/types.py`) and design spec (`docs/DESIGN.md`).
 - JSON io for the contracts and the eval-set format (`src/qts/io.py`).
 - Fetch scripts for fonts, text corpora, open-source game UI strings and the background clip library (`tools/fetch/`).

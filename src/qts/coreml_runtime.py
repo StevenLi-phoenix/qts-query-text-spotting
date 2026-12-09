@@ -130,6 +130,7 @@ def export_query_set(ckpt_path: str | Path, queries: Sequence[str], size: tuple[
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
     ml.save(str(tmp / "model.mlpackage"))
+    _compile_into(tmp)
     np.savez(tmp / "query.npz", tok=tok.numpy().astype(np.float16), q=q.numpy().astype(np.float16),
              ref_image=image.numpy().astype(np.float16), ref_out=ref.numpy().astype(np.float32))
     meta = {
@@ -143,6 +144,26 @@ def export_query_set(ckpt_path: str | Path, queries: Sequence[str], size: tuple[
     os.replace(tmp, out_dir)  # the cache entry only ever appears complete
     log.info("exported %d-query Core ML graph %dx%d to %s (trace %.1f s, convert %.1f s)", len(texts), w, h, out_dir, meta["trace_s"], meta["convert_s"])
     return meta
+
+
+def _compile_into(model_dir: Path) -> Path:
+    """``model.mlpackage`` -> ``model.mlmodelc`` next to it. Loading the compiled model from a FIXED path lets macOS
+    keep its Neural Engine compilation: on a Mac mini M4 the first load of a 45-query graph takes ~60 s, later loads in
+    new processes ~0.4 s. (``MLModel(mlpackage)`` compiles into a temporary directory on every load and pays the 60 s
+    each time.) The Neural Engine cache is per user account: the first load by another account pays once more."""
+    import coremltools as ct
+
+    dst = model_dir / "model.mlmodelc"
+    if not dst.exists():
+        t0 = time.perf_counter()
+        tmp = Path(ct.utils.compile_model(str(model_dir / "model.mlpackage")))
+        part = model_dir / "model.mlmodelc.partial"
+        if part.exists():
+            shutil.rmtree(part)
+        shutil.move(str(tmp), part)
+        os.replace(part, dst)
+        log.info("compiled %s (%.1f s)", dst, time.perf_counter() - t0)
+    return dst
 
 
 class CoreMLPredictor:
@@ -161,8 +182,11 @@ class CoreMLPredictor:
         self.tok, self.q = z["tok"], z["q"]
         self.decode_cfg = decode or DecodeConfig()
         t0 = time.perf_counter()
-        self.ml = ct.models.MLModel(str(model_dir / "model.mlpackage"), compute_units=getattr(ct.ComputeUnit, compute_units))
+        compiled = _compile_into(model_dir)  # no-op when the cache entry already has it
+        self.ml = ct.models.CompiledMLModel(str(compiled), compute_units=getattr(ct.ComputeUnit, compute_units))
         self.load_s = time.perf_counter() - t0
+        if self.load_s > 20:
+            log.info("first load of this graph by this account compiled it for the device (%.0f s); later loads reuse it", self.load_s)
         self.compute_units = compute_units
         self._index = {t: k for k, t in enumerate(self.queries)}
         p = min(max(float(self.decode_cfg.bin_thr), 1e-6), 1 - 1e-6)
