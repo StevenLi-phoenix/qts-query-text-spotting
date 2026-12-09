@@ -72,6 +72,12 @@ loss:
   w_geo: 3.0  # was 1.0: in a 4000-step trial the boxes of large subtitles got tighter (ksp_subs: corner error 0.124 -> 0.117 h, F1@IoU.5 - F1@IoU.7 0.051 -> 0.024)
   w_hardneg: 0.0
   w_chain: 0.1
+  # symmetric focal weights (was 0.25 = negatives weighted 3x): with 0.25 a cell whose true match probability is
+  # 0.7 is trained towards 0.44, so real matches sat at 0.3-0.5 and half of them fell below a 0.5 threshold
+  # (ksp_subs step 60k: F1 0.997 at tau 0.36, recall 0.54 at tau 0.5). The ranking is the same; the change moves
+  # the operating point of tau = 0.5 to the high-recall side. The checkpoint the run continued from had its match
+  # bias raised by ln 3 once (tools/diag/shift_match_bias.py), which is the same shift applied to the logits.
+  focal_alpha: 0.5
   align_pixels: 4096
   aux_char_pixels: 640
   aux_bg_pixels: 128
@@ -80,7 +86,6 @@ loss:
   align_w_bg: 0.5
   hard_thr: 0.2
   hard_min_frac: 0.05
-  focal_alpha: 0.25
   focal_gamma: 2.0
   geo_beta: 0.1
   geo_band_weight: 0.5
@@ -164,6 +169,10 @@ data:
 decode:
   bin_thr: 0.3
   min_score: 0.15
+  # component score = mean of the best half of its cells (rim cells just above bin_thr no longer dilute it).
+  # Step-70k checkpoint, same maps, mean -> core: AP@IoU.5 synth 0.707 -> 0.714, case (with near-misses) 0.489 -> 0.511, ksp 0.998 -> 0.999
+  score_mode: core
+  score_core: 0.5
   min_cells: 1
   max_components: 64
   near_frac: 0.25
@@ -185,6 +194,7 @@ train:
   log_every: 50
   ckpt_every: 2000
   keep_ckpts: 3
+  keep_eval_ckpts: true  # eval_<step>.pt of every in-loop evaluation: the final weights are picked by the hard-line metrics
   eval_every: 10000
   eval_sets:
   - data/val/synth_heldout

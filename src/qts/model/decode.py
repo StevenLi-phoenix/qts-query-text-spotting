@@ -34,7 +34,7 @@ class DecodeConfig:
     # how a component is scored: "mean" = mean probability of all its cells (cells just above ``bin_thr`` at the
     # rim pull it down, the more the thinner the component); "core" = mean of the best ``score_core`` share of
     # its cells (the kernel the match map is trained on is the middle half of the line)
-    score_mode: str = "mean"
+    score_mode: str = "core"
     score_core: float = 0.5
     min_cells: int = 1
     max_components: int = 64  # only the largest components are decoded (bounds the cost on noisy maps)

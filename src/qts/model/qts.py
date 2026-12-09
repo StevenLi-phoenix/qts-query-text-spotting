@@ -120,7 +120,7 @@ class QTSModel(nn.Module):
         if use_chain:
             res["chain_u"] = chain_u.view(b, k, -1, h // 2, w // 2)
             res["chain_m"] = chain_m.view(b, k, -1, h // 2, w // 2)
-            res["chain_theta"] = self.chain.log_theta.detach().exp()[0]
+            res["chain_theta"] = self.chain.bounded_log_theta().detach().exp()  # (scales,)
             res["chain_radius"] = self.chain.radius
         return res
 

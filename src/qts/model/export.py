@@ -114,6 +114,6 @@ class SingleQueryGraph(nn.Module):
             coarse = F.interpolate(F.max_pool2d(coarse, 3, 1, 1), scale_factor=2.0, mode="nearest")[:, :, :h8, :w8]
             mm = torch.cat([fine[:, :1], coarse[:, :1]], 1)  # (1, 2, h8, w8): M per scale
             temp = ch.log_temp.exp().clamp(0.2, 5.0).view(1, N_SCALES, 1, 1)
-            u = ((torch.log(mm + _EPS) - ch.log_theta.view(1, N_SCALES, 1, 1)) / temp).clamp(-_U_MAX, _U_MAX)
+            u = ((torch.log(mm + _EPS) - ch.bounded_log_theta().view(1, N_SCALES, 1, 1)) / temp).clamp(-_U_MAX, _U_MAX)
             feats = torch.cat([mm, u / _U_MAX, fine[:, 1:2], coarse[:, 1:2], fine[:, 2:3], coarse[:, 2:3]], 1)
         return m.aggregator(x8, slim8, ctx8, q.reshape(1, -1), feats)

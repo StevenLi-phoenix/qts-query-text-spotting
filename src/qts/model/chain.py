@@ -39,6 +39,9 @@ N_SCALES = 2
 CHAIN_CHANNELS = 4 * N_SCALES
 _EPS = 1e-4
 _U_MAX = 6.0
+# bounds of the learned 'complete chain' threshold on the bottleneck attention: it can neither run away to a
+# value no chain reaches nor collapse to one every chain passes
+_THETA_MIN, _THETA_MAX = 2e-3, 0.5
 
 
 def chain_maps(
@@ -136,6 +139,10 @@ class ChainVerifier(nn.Module):
         self.log_theta = nn.Parameter(torch.full((N_SCALES,), math.log(theta)))
         self.log_temp = nn.Parameter(torch.zeros(N_SCALES))
 
+    def bounded_log_theta(self) -> torch.Tensor:
+        """(N_SCALES,) log threshold actually used, kept inside [_THETA_MIN, _THETA_MAX]."""
+        return self.log_theta.clamp(math.log(_THETA_MIN), math.log(_THETA_MAX))
+
     def forward(
         self, att: torch.Tensor, ink: torch.Tensor, qlen: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -150,6 +157,6 @@ class ChainVerifier(nn.Module):
             stack = chain_stack(att.half() if half else att.float(), ink, qlen, self.radius).float()
             m = stack[:, :, 0]
             temp = self.log_temp.exp().clamp(0.2, 5.0).view(1, N_SCALES, 1, 1)
-            u = ((torch.log(m + _EPS) - self.log_theta.view(1, N_SCALES, 1, 1)) / temp).clamp(-_U_MAX, _U_MAX)
+            u = ((torch.log(m + _EPS) - self.bounded_log_theta().view(1, N_SCALES, 1, 1)) / temp).clamp(-_U_MAX, _U_MAX)
             feats = torch.cat([m, u / _U_MAX, stack[:, :, 1], stack[:, :, 2]], 1)
         return feats, u, m

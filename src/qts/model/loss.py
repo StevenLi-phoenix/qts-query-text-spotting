@@ -276,6 +276,7 @@ class QTSLoss(nn.Module):
                 fired = ((u > 0) & neg8)[:, :, 0].flatten(2).any(-1)
                 on_match = F.max_pool2d(pos.float(), 2, 2) > 0  # kernels of the matched spans at stride 8
                 either = (u > 0).any(2)
+                th = out["chain_theta"].reshape(-1) if "chain_theta" in out else u.new_zeros(1)
                 chain_logs = {
                     "chain_acc_match": (either & on_match).sum() / on_match.sum().clamp(min=1),
                     "chain_tgt_match": (pos8.any(2) & on_match).sum() / on_match.sum().clamp(min=1),
@@ -283,7 +284,8 @@ class QTSLoss(nn.Module):
                     "chain_neg": c_neg,
                     "chain_acc_pos": ((u > 0) & pos8).sum() / n_pos8.clamp(min=1),
                     "chain_neg_fired": (fired & qv & ~has8).sum() / (qv & ~has8).sum().clamp(min=1),
-                    "chain_theta": out["chain_theta"] if "chain_theta" in out else u.new_zeros(()),
+                    "chain_theta": th[0],
+                    "chain_theta_coarse": th[-1],
                 }
 
         # ---- geometry on every cell inside a matched span -----------------------------------------

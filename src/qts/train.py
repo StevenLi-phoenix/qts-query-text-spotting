@@ -496,14 +496,14 @@ def train(
             log.info(
                 "step %d/%d lr %.2e loss %.4f | align %.3f (pos %.3f tn %.3f bg %.3f acc %.2f) aux %.3f (acc %.2f) "
                 "match %.4f dice %.3f geo %.3f (corner %.2fh edge %.2fh) | pos-prob %.2f neg-peak %.2f | gnorm %.2f "
-                "(skipped %.0f%%) scale %.1f | hardneg %.3f (p %.2f) chain %.3f (pos-acc %.2f neg-fired %.2f theta %.3f) "
+                "(skipped %.0f%%) scale %.1f | hardneg %.3f (p %.2f) chain %.3f (pos-acc %.2f neg-fired %.2f theta %.3f/%.3f) "
                 "on-match %.2f/%.2f near-miss-long %.0f%% peak %.2f%s | %.2f it/s %.0f img/s data-wait %.0f%% worker ms gen %.0f aug %.0f enc %.0f | mem %.1fG",
                 step, tc.steps, lr, avg["loss"], avg["align"], avg["align_pos"], avg["align_textnull"], avg["align_bg"],
                 avg["align_acc_pos"], avg["aux"], avg["aux_acc_char"], avg["match_focal"], avg["match_dice"], avg["geo"],
                 avg.get("geo_corner_err_h", float("nan")), avg.get("geo_edge_err_h", float("nan")), avg["match_pos_prob"],
                 avg["match_neg_peak"], avg["grad_norm"], avg["grad_skipped"] * 100, avg["align_scale"],
                 avg.get("hardneg", 0.0), avg.get("hardneg_prob", 0.0), avg.get("chain", 0.0), avg.get("chain_acc_pos", 0.0),
-                avg.get("chain_neg_fired", 0.0), avg.get("chain_theta", 0.0), avg.get("chain_acc_match", 0.0),
+                avg.get("chain_neg_fired", 0.0), avg.get("chain_theta", 0.0), avg.get("chain_theta_coarse", 0.0), avg.get("chain_acc_match", 0.0),
                 avg.get("chain_tgt_match", 0.0), avg.get("frac_nearmiss_long", 0.0) * 100,
                 avg.get("nearmiss_long_peak", 0.0),
                 "" if "distill" not in avg else " | distill {:.3f} (P {:.3f} cos-text {:.2f} feat {:.3f} align-kl {:.3f} match {:.4f} geo {:.3f})".format(
