@@ -1104,7 +1104,7 @@ class Fuzzy(Scene):
         c, t = x.c, x.t
         c.clear(kit.col(BG))
         chapter(x, 6, "One edit away", "差一个字")
-        st = min(143.8 + t, 146.3)
+        st = min(143.8 + t, 145.8)
         img, _ = self.vid.image(st)
         i = max(0, bisect.bisect_right(self.pts, st + 1e-6) - 1)
         key = self.pts[i]

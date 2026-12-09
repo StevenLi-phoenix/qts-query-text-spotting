@@ -21,19 +21,33 @@ def main():
     OUT.mkdir(exist_ok=True)
     z = media.npz(str(media.WORK / "maps" / "ksp_bill.npz"))
     pts = list(z["pts"]); dets = json.loads(str(z["dets"]))
-    i = min(range(len(pts)), key=lambda k: abs(pts[k] - 145.6))
+    # the frame where the subtitle is largest while sitting in the right half, clear of the text block and the chips
+    def ok(k):
+        ds = [d for d in dets[k] if d["score"] >= 0.5]
+        if not ds: return None
+        d = max(ds, key=lambda d: d["score"]); q = np.asarray(d["quad"]); cx, cy = q.mean(0)
+        return (q[:, 0].min() > 820 and q[:, 0].max() < 1900 and 200 < cy < 640) and float(np.linalg.norm(q[3] - q[0]))
+    cand = [(ok(k), k) for k in range(len(pts)) if ok(k)]
+    i = max(cand)[1] if cand else min(range(len(pts)), key=lambda k: abs(pts[k] - 145.6))
     v = media.Video(media.SRC["ksp"]); rgb, _ = v.frame(pts[i]); v.close()
     img = kit.to_image(rgb)
     d = max(dets[i], key=lambda d: d["score"])
     q0 = np.asarray(d["quad"])
     for lang in ("en", "zh"):
         s = skia.Surface(W, H); c = s.getCanvas(); c.clear(kit.col(BG))
-        cam = Cam(1920, 1080, skia.Rect(0, 0, W, H), q0[:, 0].mean() - 330, q0[:, 1].mean() - 90, 1.45)
-        cam.draw(c, img, bright=0.9)
-        sh = skia.GradientShader.MakeLinear([skia.Point(0, 0), skia.Point(1250, 0)], [kit.col(BG, 0.97), kit.col(BG, 0.0)])
-        c.drawRect(skia.Rect(0, 0, W, H), skia.Paint(Shader=sh))
-        kit.vgrad(c, 760, H, BG, 0.0, BG, 0.85)
-        q = cam.q(d["quad"])
+        # place the frame so the tracked subtitle sits right of the title block, well above the chips
+        z = 1.1; qc = q0.mean(0); ox, oy = 1330 - qc[0] * z, 600 - qc[1] * z
+        c.save(); c.translate(ox, oy); c.scale(z, z)
+        kit.draw_image(c, img, skia.Rect(0, 0, 1920, 1080), hq=True, bright=0.9)
+        c.restore()
+        e = max(0.0, ox) + 160
+        c.drawRect(skia.Rect(0, 0, e, H), kit.paint(BG, 0.97))
+        sh = skia.GradientShader.MakeLinear([skia.Point(e, 0), skia.Point(1250, 0)], [kit.col(BG, 0.97), kit.col(BG, 0.0)])
+        c.drawRect(skia.Rect(e, 0, W, H), skia.Paint(Shader=sh))
+        bot = oy + 1080 * z
+        kit.vgrad(c, bot - 260, bot, BG, 0.0, BG, 1.0)
+        c.drawRect(skia.Rect(0, bot - 1, W, H), kit.paint(BG, 1.0))
+        q = [(p[0] * z + ox, p[1] * z + oy) for p in d["quad"]]
         kit.polyline(c, q, CYAN, 3, 1, closed=True, glow=10)
         kit.corner_brackets(c, q, CYAN, 5, 1, glow=10)
         kit.text(c, f"{d['score']:.2f}", q[0][0], q[0][1] - 16, kit.font("monob", 30), CYAN, 1, shadow=8)

@@ -24,7 +24,7 @@ LEVELS = {"open": (0.55, 0.6, 0.0, 0.5), "title": (0.9, 0.9, 0.0, 0.0), "problem
           "idea": (0.7, 0.6, 0.5, 0.0), "data": (0.7, 0.7, 0.7, 0.4), "eval": (0.8, 0.8, 0.8, 0.6),
           "replace": (0.8, 0.8, 0.9, 0.6), "fuzzy": (0.75, 0.8, 0.9, 0.6), "speed": (0.75, 0.8, 1.0, 0.7),
           "limits": (0.6, 0.5, 0.3, 0.0), "outro": (0.9, 0.7, 0.4, 0.0)}
-MUSIC_GAIN = 1.7
+MUSIC_GAIN = 2.4
 BPM = 96.0
 BEAT = 60.0 / BPM
 # D minor-ish loop: Dm9, Bbmaj7, Fmaj7/A, C6 (MIDI notes)
