@@ -1,6 +1,6 @@
 """Dump the model's internal maps for a video window (for the architecture shots of the promo).
 
-Runs in the yolo-ocr environment on CPU (no GPU needed: 5.6M parameters, a few hundred frames):
+Runs in the QTS environment on CPU (no GPU needed: 5.6M parameters, a few hundred frames):
 
     python promo/prep/dump_maps.py --video SRC --ckpt runs/qts_s3/final.pt --query "Bill's Mun Rocket" \
         --start 141 --end 150 --out promo/work/maps/ksp_bill.npz

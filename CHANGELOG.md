@@ -8,6 +8,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 - Credits for the model work (Claude Fable 5.2 + Gemini) and the promo films (Claude Opus 5.5): READMEs, the films' end card, upload texts.
 
 ### Changed
+- Repository renamed from `yolo-ocr` to `qts-query-text-spotting` (same name as the Hugging Face repo).
 - READMEs, design spec, promo films and upload texts no longer name the training GPU or the training time; the final-run scene shows steps, parameters, pretrained weights (0) and synthetic share (100 %).
 - READMEs and résumé lines document `qts.spot` as a generic entry point; `deploy/mac/install.sh` installs to `~/qts` by default.
 

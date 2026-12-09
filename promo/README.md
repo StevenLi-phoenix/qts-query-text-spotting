@@ -19,12 +19,12 @@ model's own maps and the product's own masked / replaced footage; footage frames
 | `src/audio.py` | synthesized score + sound effects, ducking, loudness normalisation to −14 LUFS |
 | `src/render.py` | plan / stills / video / audio |
 | `src/cover.py`, `src/fonts.py` | covers; static font instances |
-| `prep/` | data preparation, run in the yolo-ocr checkout (CPU only) |
+| `prep/` | data preparation, run in the QTS checkout (CPU only) |
 | `work/`, `out/` | generated, not in git |
 
 ## Rebuild
 
-The footage, evaluation sets, runs and weights live in the yolo-ocr checkout (not in git), so rendering runs on the
+The footage, evaluation sets, runs and weights live in the QTS checkout (not in git), so rendering runs on the
 machine that has it. `QTS_REPO` points at that checkout (default `~/Codes/yolo-ocr`); `promo/` can sit anywhere.
 
 ```bash
@@ -35,7 +35,7 @@ uv pip install --python .venv/bin/python skia-python numpy av opencv-python-head
 # fonts: Inter[opsz,wght].ttf, JetBrainsMono[wght].ttf (Google Fonts, OFL) and NotoSansCJKsc-{Regular,Medium,Bold,Black}.otf into work/fonts
 .venv/bin/python src/fonts.py work/fonts
 
-# data preparation, from the yolo-ocr checkout with its own .venv (W = absolute path of promo/work)
+# data preparation, from the QTS checkout with its own .venv (W = absolute path of promo/work)
 python promo/prep/dump_maps.py --video data/eval_src/yt_J6ZHrNRN6UQ/src.mp4 --query "Bill's Mun Rocket" --start 141 --end 150 --out $W/maps/ksp_bill.npz
 bash promo/prep/fuzzy.sh $W/fuzzy
 bash promo/prep/mask_windows.sh $W/e2e

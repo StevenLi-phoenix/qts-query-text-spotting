@@ -1,6 +1,6 @@
 """Pick case-recording frames where the OCR baseline misses a hand-labelled target instance and QTS does not.
 
-usage (yolo-ocr checkout): python promo/prep/case_compare.py OUT.json
+usage (QTS checkout): python promo/prep/case_compare.py OUT.json
 Reads data/eval/case_p2_tneg (GT), runs/final/qts_final_180k/preds/case_p2_tneg.jsonl and
 runs/final/baselines/case_p2_tneg/ocr_orig_fuzzy.jsonl; hit = axis-aligned IoU >= 0.5 at score >= 0.5 (the report's tau).
 The target string itself is never printed or written: frames are identified by image path and time only.

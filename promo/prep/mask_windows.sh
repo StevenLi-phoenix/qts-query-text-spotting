@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Extra masking demos from the full-video detections of the final weights (runs/final/e2e/case/dets.jsonl): only the
-# track + margin + render step (qts.apply mask, CPU), same defaults as tools/e2e_demo.sh. Run from the yolo-ocr checkout:
+# track + margin + render step (qts.apply mask, CPU), same defaults as tools/e2e_demo.sh. Run from the QTS checkout:
 #   bash promo/prep/mask_windows.sh OUT_DIR
 set -euo pipefail
 OUT=${1:?out dir}

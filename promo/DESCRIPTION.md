@@ -21,7 +21,7 @@ QTS（Query-conditioned Text Spotting）换了个问法：不读整个画面，�
 - Mac mini M4 神经引擎（Core ML fp16）每帧 13.9–14.3 毫秒；OCR 流水线在 GPU 上约 150 毫秒
 - 局限：只适用于屏幕上的界面文字和字幕，街景和文档文字召回只有 0.28–0.53
 
-代码：https://github.com/StevenLi-phoenix/yolo-ocr
+代码：https://github.com/StevenLi-phoenix/qts-query-text-spotting
 权重：https://huggingface.co/Steven10429/qts-query-text-spotting
 
 制作：策划与监制 Steven Li；模型设计、训练与评测 Claude Fable 5.2（Anthropic）+ Gemini（Google）；本片脚本、画面、配音、音乐 Claude Opus 5.5（Anthropic）。
@@ -48,7 +48,7 @@ QTS (Query-conditioned Text Spotting) asks the question directly instead of read
 - 13.9–14.3 ms per frame on the Mac mini M4 Neural Engine (Core ML fp16); the OCR pipeline needs about 150 ms per frame on a GPU
 - Limits: built for screen UI text and subtitles; on street scenes and documents recall is only 0.28–0.53
 
-Code: https://github.com/StevenLi-phoenix/yolo-ocr
+Code: https://github.com/StevenLi-phoenix/qts-query-text-spotting
 Weights: https://huggingface.co/Steven10429/qts-query-text-spotting
 
 Credits: concept and direction Steven Li; model design, training and evaluation Claude Fable 5.2 (Anthropic) + Gemini (Google); this film (script, graphics, narration, music) Claude Opus 5.5 (Anthropic).

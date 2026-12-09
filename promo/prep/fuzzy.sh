@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-edit query variants of an on-screen subtitle, each run as its own single query (CPU), then the same
-# track + margin post-processing as qts.apply (export only). Run from the yolo-ocr checkout on the eval machine:
+# track + margin post-processing as qts.apply (export only). Run from the QTS checkout on the eval machine:
 #   bash promo/prep/fuzzy.sh OUT_DIR
 set -euo pipefail
 OUT=${1:?out dir}

@@ -1,6 +1,6 @@
 """Per-frame detections of QTS and the OCR baseline on one KSP clip, each with its IoU against the hand label.
 
-usage (yolo-ocr checkout): python promo/prep/ksp_iou.py OUT.json [clip=ksp_a]
+usage (QTS checkout): python promo/prep/ksp_iou.py OUT.json [clip=ksp_a]
 For every frame of the clip and every subtitle query: detections with score >= 0.5 (the report's tau), each with the
 best IoU against that query's labelled quads on the frame (0 when the query is not on screen). IoU of filled quads
 at 720p, the eval set's resolution.

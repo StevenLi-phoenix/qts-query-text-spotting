@@ -1252,7 +1252,7 @@ class Outro(Scene):
         tag = x.L("Ask for a string. Get every place it appears.", "给一串字，找出它出现的每一处。")
         kit.text(c, tag, W / 2, 500, kit.F("semi", 38, x.lang, tag), INK, a * kit.ramp(t, 0.6, 1.2), align="c")
         la = kit.ramp(t, 1.2, 1.8) * out
-        links = [("GitHub", "github.com/StevenLi-phoenix/yolo-ocr"), ("Hugging Face", "huggingface.co/Steven10429/qts-query-text-spotting")]
+        links = [("GitHub", "github.com/StevenLi-phoenix/qts-query-text-spotting"), ("Hugging Face", "huggingface.co/Steven10429/qts-query-text-spotting")]
         for k, (n, u) in enumerate(links):
             yy = 610 + k * 62
             kit.text(c, n, W / 2 - 40, yy, kit.font("semi", 24), MUTED, la, align="r")
