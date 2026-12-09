@@ -19,7 +19,12 @@ EPS = 1e-9
 
 
 class CaseTable:
-    def __init__(self, cases: Sequence[Case], iou_thrs: Sequence[float], cover_thr: float) -> None:
+    def __init__(
+        self, cases: Sequence[Case], iou_thrs: Sequence[float], cover_thr: float, margin_px: float = 0.0
+    ) -> None:
+        """``margin_px``: every prediction box is grown outwards by this many px before coverage / spill are
+        computed (matching, corner error, jitter keep the bare boxes); 0 = bare boxes, results unchanged."""
+        self.margin_px = float(margin_px)
         self.cases = list(cases)
         self.iou_thrs = tuple(iou_thrs)
         self.primary = self.iou_thrs[0]
@@ -88,7 +93,7 @@ class CaseTable:
             n_g = len(c.gt_polys)
             if not c.n_pred and not n_g:
                 continue
-            gcov, area, out = c.state_arrays()
+            gcov, area, out = c.state_arrays(self.margin_px)
             lo, hi = self.toff[i], self.toff[i] + c.n_pred + 1
             self.t_cov[lo:hi] = gcov.sum(axis=1)
             self.t_ge[lo:hi] = (gcov >= cover_thr - EPS).sum(axis=1)

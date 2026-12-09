@@ -32,6 +32,8 @@ def cmd_score(a: argparse.Namespace) -> int:
         jitter_gap=a.jitter_gap,
         limit=a.limit or None,
         fuzzy_min_len=a.fuzzy_min_len,
+        margin_px=a.margin_px,
+        extra_margins=_floats(a.extra_margins),
         name=a.name or "",
     )
     rep = score(Path(a.eval), Path(a.pred), cfg)
@@ -89,6 +91,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="leave out negative queries that are a one-edit variant with at least this many inked characters "
         "(fuzzy matching reports them on purpose); 0 = score them as negatives",
+    )
+    s.add_argument(
+        "--margin-px",
+        type=float,
+        default=0.0,
+        help="grow every detection outwards by this many px before coverage / spill (deployment margin; "
+        "0 = bare boxes). Matching, corner error and jitter always use the bare boxes",
+    )
+    s.add_argument(
+        "--extra-margins",
+        default="",
+        help="comma-separated px margins whose coverage / spill at --thr are added to the report under 'margins'",
     )
     s.add_argument(
         "--only-predicted-queries",

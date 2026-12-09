@@ -9,6 +9,8 @@ Metric definitions (see also ``docs`` in ``qts.eval.report`` / the CLI ``--help`
   ``instance_pos`` restricts the same numbers to positive queries.
 * **coverage** per GT span = area(GT & union of the kept predictions of that query) / area(GT);
   mean over GT spans and the share of GT with coverage >= ``cover_thr``.
+  With ``margin_px`` > 0 every kept box is grown outwards by that many px first (``geometry.grow_quad``); this
+  is the deployed mask (``qts.track`` safety margin) and changes coverage / spill only.
 * **spill** = share of the kept predictions' union area that lies outside every GT span / ignore span /
   ignore region of that query (micro over all cases; ``ratio_pos`` over positive queries only).
 * **corner error** of matched predictions (IoU >= 0.5): mean distance of corresponding corners (reading
@@ -63,6 +65,11 @@ class ScoreConfig:
     # fuzzy matching: negative queries that are a one-edit variant (qts.types.FUZZY_KINDS) with at least this many
     # inked characters are left out (reporting them is wanted, see docs/DESIGN.md section 1); 0 = they are negatives
     fuzzy_min_len: int = 0
+    # deployment margin: every kept detection is grown outwards by this many px before coverage / spill are computed
+    # (qts.track PostConfig.margin_px, 1 px at 720p); matching / IoU / corner error / jitter stay on the bare boxes
+    margin_px: float = 0.0
+    # more margins whose coverage / spill at the fixed threshold are listed under ``report["margins"]``
+    extra_margins: tuple[float, ...] = ()
     name: str = ""
 
     @property
@@ -377,6 +384,20 @@ def curve_points(tb: CaseTable, grid: np.ndarray, sw: dict[str, np.ndarray], cfg
     return rows
 
 
+def margin_key(m: float) -> str:
+    return f"{m:g}"
+
+
+def margins_block(cases: list[Case], tb: CaseTable, cfg: ScoreConfig) -> dict[str, Any]:
+    """Coverage / spill at the fixed threshold with the boxes grown by each of ``cfg.extra_margins`` px."""
+    out: dict[str, Any] = {}
+    for m in dict.fromkeys(cfg.extra_margins):
+        t = tb if m == tb.margin_px else CaseTable(cases, cfg.iou_thrs, cfg.cover_thr, m)
+        cov, spill = cover_block(t.sweep(t.all(), np.array([cfg.tau])), 0, cfg.cover_thr)
+        out[margin_key(m)] = {"margin_px": m, "coverage": cov, "spill": spill}
+    return out
+
+
 # ---------------------------------------------------------------------------------------- speed
 def speed_block(lines: Sequence[PredLine], images: set[str]) -> dict[str, Any]:
     per_img: dict[str, float] = {}
@@ -433,7 +454,7 @@ def score_cases(
     cases: list[Case], cfg: ScoreConfig, stats: BuildStats | None = None, lines: Sequence[PredLine] = ()
 ) -> dict[str, Any]:
     t0 = time.time()
-    tb = CaseTable(cases, cfg.iou_thrs, cfg.cover_thr)
+    tb = CaseTable(cases, cfg.iou_thrs, cfg.cover_thr, cfg.margin_px)
     log.info("case table built in %.1fs", time.time() - t0)
     taus, info = pick_ops(tb, cfg)
     report: dict[str, Any] = {
@@ -449,6 +470,8 @@ def score_cases(
             "max_dets": cfg.max_dets,
             "limit": cfg.limit,
             "fuzzy_min_len": cfg.fuzzy_min_len,
+            "margin_px": cfg.margin_px,
+            "extra_margins": list(cfg.extra_margins),
         },
         "counts": {
             "n_items": stats.n_items if stats else None,
@@ -462,6 +485,7 @@ def score_cases(
         "mask_max_frac": info["mask_max_frac"],
     }
     report.update(metrics_block(tb, tb.all(), taus, cfg))
+    report["margins"] = margins_block(cases, tb, cfg)
     report["curve"] = curve_points(tb, info["grid"], info["sweep"], cfg)
     report["slices"] = slices_block(tb, taus, cfg)
     report["speed"] = speed_block(list(lines), {c.image for c in cases})

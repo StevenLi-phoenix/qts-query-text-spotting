@@ -95,6 +95,17 @@ def format_report(rep: dict[str, Any]) -> str:
             f"speed: {f(sp['ms_per_frame_mean'], 1)} ms/frame mean, p50 {f(sp['ms_per_frame_p50'], 1)}, "
             f"p95 {f(sp['ms_per_frame_p95'], 1)} over {sp['n_frames']} frames"
         )
+    pm = rep.get("params", {})
+    if pm.get("margin_px"):
+        out.append(f"coverage / spill below: boxes grown outwards by {pm['margin_px']:g} px first (--margin-px)")
+    if rep.get("margins"):
+        out.append(
+            "coverage >= thr / spill at the fixed tau with grown boxes: "
+            + "; ".join(
+                f"+{m['margin_px']:g}px {f(dig(m, 'coverage', 'frac_ge'), pct=True)} / {f(dig(m, 'spill', 'ratio'), pct=True)}"
+                for m in rep["margins"].values()
+            )
+        )
     mm = rep.get("mask_max_frac")
     header = [
         "op",

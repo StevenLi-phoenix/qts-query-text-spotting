@@ -99,8 +99,8 @@ def tiny(fe, tmp_path, monkeypatch):
         ("jitter_mean", None, None),  # no clip sequence: not applicable
         ("jitter_mean", 0.03, False),
         ("corner_mean", None, False),  # required metric without data fails
-        ("cov_frac", 0.99, True),
-        ("cov_frac", 0.98, False),
+        ("cov_frac_m1", 0.99, True),
+        ("cov_frac_m1", 0.98, False),
     ],
 )
 def test_check_value(fe, key, value, expected):
@@ -123,7 +123,7 @@ def test_score_limit_matches_limited_prediction(tmp_path):
 def test_end_to_end_numbers_equal_direct_scoring(fe, tiny, tmp_path):
     spec, root = tiny
     runner = FakeRunner(offset=0.5)
-    a = _args(fe, tmp_path)
+    a = _args(fe, tmp_path, fuzzy_min_len=0)  # strict convention: the substitute variant is a negative query
     assert fe.run(a, runner) == 0
     out = tmp_path / "out"
     md = (out / "report.md").read_text()
@@ -138,6 +138,9 @@ def test_end_to_end_numbers_equal_direct_scoring(fe, tiny, tmp_path):
     assert s["f1_50"] == pytest.approx(d["instance"]["iou50"]["f1"])
     assert s["f1_70"] == pytest.approx(d["instance"]["iou70"]["f1"])
     assert s["cov_frac"] == pytest.approx(d["coverage"]["frac_ge"])
+    for m in (1.0, 2.0):  # the hard-line coverage columns equal a direct scoring with the grown boxes
+        grown = score(root, out / "preds" / "tiny.jsonl", ScoreConfig(margin_px=m))["ops"]["fixed"]["coverage"]["frac_ge"]
+        assert s[f"cov_frac_m{m:g}"] == pytest.approx(grown)
     assert s["jitter_mean"] == pytest.approx(d["tracking"]["jitter"]["mean"])
     assert s["neg_by_kind"]["substitute"]["fp"] == 0  # the 0.2-score false positive is below tau 0.5
     assert summ["sets"]["tiny"]["verdict"]["pass"] is True
@@ -165,7 +168,7 @@ def test_prediction_reuse_force_and_incomplete(fe, tiny, tmp_path):
     fe.run(a, runner)
     assert runner.calls == 4
     summ = json.loads((tmp_path / "out" / "summary.json").read_text())
-    assert summ["sets"]["tiny"]["metrics"]["n_cases"] == 4  # 2 frames x 2 queries
+    assert summ["sets"]["tiny"]["metrics"]["n_cases"] == 2  # 2 frames x (target; the one-edit variant is left out by the default fuzzy convention)
 
 
 def test_legacy_baseline_gets_restricted_model_row(fe, tiny, tmp_path, monkeypatch):
@@ -497,3 +500,134 @@ def test_every_report_number_is_the_scorers(fe, tiny, tmp_path):
     assert m["spill"] == pytest.approx(o["spill"]["ratio"]) and m["query_fpr"] == pytest.approx(o["query"]["fpr"])
     assert m["ms_frame"] == pytest.approx(rep["speed"]["ms_per_frame_mean"]) and m["n_cases"] == rep["n_cases"]
     assert summ["sets"]["tiny"]["operating_points"]["best_f1_tau"] == pytest.approx(rep["ops"]["best_f1"]["tau"])
+
+
+# ------------------------------------------------------------------------------------------------ conventions of the report
+TARGET = "alpha beta"
+
+
+def _make_case_set(root: Path, n: int = 6) -> None:
+    """A case-video-like set: the hand-labelled target plus an OCR-generated positive whose box is wrong, and a variant."""
+    items = []
+    for i in range(n):
+        qs = [
+            pos(TARGET, [rect(20 + 3 * i, 40, 120, 20)], tracks=[7]),
+            pos("auto text", [rect(20, 100, 80, 20)], tracks=[8]),
+            neg("alpha bexa", "substitute"),
+            neg("beta alpha", "shuffle"),
+        ]
+        items.append(item(f"frames/{i}.png", qs, clip="c", frame=i))
+    write_index(root, items)
+
+
+class CaseRunner(FakeRunner):
+    """Target 1 px inside the GT box on every side (bare coverage 88%); the auto text 3 px off; the variant fires at 0.8."""
+
+    def predict_set(self, root, out, limit):
+        self.calls += 1
+        lines = []
+        for it in read_index(root):
+            for q in it.queries:
+                if q.text == TARGET:
+                    dets = [Detection(quad=rect(s.quad[0, 0] + 1, s.quad[0, 1] + 1, 118, 18), score=0.9, track_id=7) for s in q.spans]
+                elif q.spans:
+                    dets = [Detection(quad=s.quad + 3.0, score=0.9, track_id=8) for s in q.spans]
+                else:
+                    dets = [Detection(quad=rect(20, 40, 120, 20), score=0.8 if q.neg_kind == "substitute" else 0.1)]
+                lines.append(PredLine(it.image, q.text, dets, ms=1.0))
+        write_predictions(out, lines)
+        return {"frames": 6.0}
+
+
+@pytest.fixture()
+def case_set(fe, tmp_path, monkeypatch):
+    root = tmp_path / "caseset"
+    _make_case_set(root)
+    (tmp_path / "ck.pt").write_bytes(b"x")
+    base = [PredLine(it.image, q.text, [Detection(quad=s.quad, score=0.9) for s in q.spans]) for it in read_index(root) for q in it.queries]
+    write_predictions(tmp_path / "base.jsonl", base)
+    b = fe.BaselineSpec("ocr_like", pred=str(tmp_path / "base.jsonl"))
+    case = fe.SetSpec("tcase", str(root), baselines=(b,), hard_queries=(TARGET,), auto_gt=True, thr_sweep=True, by_query=True)
+    other = fe.SetSpec("tother", str(root), hard_queries=(TARGET,), in_hard_table=False, auto_gt=True)
+    monkeypatch.setattr(fe, "SET_BY_NAME", {"tcase": case, "tother": other})
+    monkeypatch.setattr(fe, "SETS", (case, other))
+    return root
+
+
+def test_hard_line_scores_only_the_hard_queries_and_judges_the_deployed_margin(fe, case_set, tmp_path):
+    assert fe.run(_args(fe, tmp_path), CaseRunner()) == 0
+    summ = json.loads((tmp_path / "out" / "summary.json").read_text())["sets"]["tcase"]
+    hard, full = summ["metrics"], summ["metrics_full_set"]
+    assert hard["n_gt"] == 6 and full["n_gt"] == 12 and summ["hard_queries"] == [TARGET]
+    assert hard["corner_mean"] < 0.1 < full["corner_mean"]  # the 3 px off auto text would fail the line, it is not scored
+    assert hard["cov_frac"] == 0.0 and hard["cov_frac_m1"] == 1.0 and hard["cov_frac_m2"] == 1.0
+    assert summ["verdict"]["pass"] is True and summ["verdict"]["checks"]["cov_frac_m1"] is True
+
+
+def test_bare_coverage_does_not_decide_the_verdict(fe, case_set, tmp_path):
+    class Tight(CaseRunner):  # 3 px inside: even +1 px does not cover 90%
+        def predict_set(self, root, out, limit):
+            self.calls += 1
+            lines = [
+                PredLine(it.image, q.text, [Detection(quad=rect(s.quad[0, 0] + 3, s.quad[0, 1] + 3, 114, 14), score=0.9, track_id=7) for s in q.spans])
+                for it in read_index(root)
+                for q in it.queries
+            ]
+            write_predictions(out, lines)
+            return {}
+
+    fe.run(_args(fe, tmp_path), Tight())
+    v = json.loads((tmp_path / "out" / "summary.json").read_text())["sets"]["tcase"]["verdict"]
+    assert v["checks"]["cov_frac_m1"] is False and not v["pass"]
+
+
+def test_report_layout_of_the_new_conventions(fe, case_set, tmp_path):
+    fe.run(_args(fe, tmp_path), CaseRunner())
+    md = (tmp_path / "out" / "report.md").read_text()
+    sec1 = md[md.index("## 1. Hard line") : md.index("## 2. ")]
+    assert "tcase (hand-labelled target name)" in sec1 and "tother" not in sec1  # one row for the case video, no duplicate sets
+    assert "--fuzzy-min-len 6" in md and "OCR-generated" in md and f"`{TARGET}`" in md  # convention + hard queries listed
+    assert "+1 px = deployed margin" in sec1 and "bare (shown only)" in sec1 and "+2 px (shown only)" in sec1
+    sec3 = md[md.index("## 3. Secondary") : md.index("## 4. ")]
+    assert "Variant hit rate" in sec3 and "not a false-positive rate" in sec3
+    neg = sec3[sec3.index("by `neg_kind`") : sec3.index("### IDF1")]
+    assert "shuffle" in neg and "substitute" not in neg.split("\n", 6)[-1]  # only true negatives get a row
+    full = sec3[sec3.index("Full-set rows") :]
+    assert "unreliable" in full and "PASS" not in full and "FAIL" not in full and "tother" in full
+    assert "hard queries at other thresholds" in md and "0.30" in md and "0.40" in md and "0.50" in md
+    assert "Per-query box quality: tcase" in md and "+1 px" in md
+
+
+def test_variant_hit_rate_in_summary_for_model_and_baseline(fe, case_set, tmp_path):
+    fe.run(_args(fe, tmp_path), CaseRunner())
+    v = json.loads((tmp_path / "out" / "summary.json").read_text())["sets"]["tcase"]["variant_hits"]
+    assert v["fake"]["n"] == 6 and v["fake"]["hit"] == 6 and v["fake"]["rate"] == 1.0
+    assert v["ocr_like"]["n"] == 6 and v["ocr_like"]["hit"] == 0  # the baseline predicts nothing for the variant
+    md = (tmp_path / "out" / "report.md").read_text()
+    assert "100.0% (6/6)" in md and "0.0% (0/6)" in md
+
+
+def test_fuzzy_min_len_zero_is_the_strict_convention(fe, case_set, tmp_path):
+    fe.run(_args(fe, tmp_path, fuzzy_min_len=0), CaseRunner())
+    md = (tmp_path / "out" / "report.md").read_text()
+    summ = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert "strict convention" in md and summ["fuzzy_min_len"] == 0
+    assert summ["sets"]["tcase"]["variant_hits"]["fake"]["n"] == 0
+    assert summ["sets"]["tcase"]["metrics_full_set"]["neg_by_kind"]["substitute"]["fp"] == 6  # variants count as false positives again
+
+
+def test_threshold_table_and_by_query_rows(fe, case_set, tmp_path):
+    fe.run(_args(fe, tmp_path), CaseRunner())
+    summ = json.loads((tmp_path / "out" / "summary.json").read_text())["sets"]["tcase"]
+    assert [r["tau"] for r in summ["threshold_table"]] == [0.3, 0.4, 0.5]
+    assert all(r["cov_frac_m1"] == 1.0 and r["n_gt"] == 6 for r in summ["threshold_table"])
+    bq = summ["by_query"]
+    assert [r["query"] for r in bq["rows"]] == [TARGET] and bq["rows"][0]["n"] == 6  # hard queries only
+    assert bq["cov_deploy"][TARGET] == 1.0 and bq["rows"][0]["cov_ge"] == 0.0 and bq["rows"][0]["left"] == pytest.approx(0.05)
+
+
+def test_hard_table_without_verdicts(fe):
+    row = {"n_cases": 3, "n_gt": 3, "corner_mean": 0.5, "cov_frac_m1": 0.1, "cov_frac": 0.1, "cov_frac_m2": 0.2}
+    assert "FAIL" in fe.hard_table([("x", row)]) and "FAIL" not in fe.hard_table([("x", row)], verdicts=False)
+    t = fe.hard_table([("x", row)], verdicts=False).splitlines()
+    assert len({ln.count("|") for ln in t}) == 1  # separator and rows have the same number of columns

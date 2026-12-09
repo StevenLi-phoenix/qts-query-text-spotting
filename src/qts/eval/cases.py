@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 import shapely
 
-from qts.eval.geometry import areas, corner_errors, intersection_areas, iou_matrix, quad_height, quad_poly
+from qts.eval.geometry import areas, corner_errors, grow_quad, intersection_areas, iou_matrix, quad_height, quad_poly
 from qts.eval.predictions import PredLine
 from qts.io import EvalItem
 from qts.types import QueryTarget, is_fuzzy_variant
@@ -78,6 +78,7 @@ class Case:
             self._match(thr)
 
         self._allowed: shapely.Geometry | None = None
+        self._grown: dict[float, list[shapely.Geometry]] = {}
         self._match_extras(iou_thrs[0])
 
     # ------------------------------------------------------------------ matching
@@ -139,8 +140,18 @@ class Case:
             self._allowed = shapely.union_all(parts) if parts else shapely.Polygon()
         return self._allowed
 
-    def state_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Union of the top-m predictions for m = 0..n against the GT.
+    def cover_polys(self, margin_px: float = 0.0) -> list[shapely.Geometry]:
+        """Prediction polygons used for coverage / spill: every box grown outwards by ``margin_px`` first (0 = as is).
+
+        Matching, IoU, corner error and jitter always use the bare boxes."""
+        if margin_px <= 0:
+            return self.pred_polys
+        if margin_px not in self._grown:
+            self._grown[margin_px] = [quad_poly(grow_quad(q, margin_px)) for q in self.pred_quads]
+        return self._grown[margin_px]
+
+    def state_arrays(self, margin_px: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Union of the top-m predictions (each grown by ``margin_px``) for m = 0..n against the GT.
 
         Returns ``(gcov, area, out)``: ``gcov[m, g]`` = share of GT ``g`` covered, ``area[m]`` = union
         area, ``out[m]`` = part of the union outside every GT / ignore span / ignore region.
@@ -153,8 +164,9 @@ class Case:
         gt_arr = np.asarray(self.gt_polys, dtype=object) if n_g else None
         ok_gt = self.gt_area > 1e-9
         union: shapely.Geometry | None = None
+        polys = self.cover_polys(margin_px)
         for m in range(1, n + 1):
-            p = self.pred_polys[m - 1]
+            p = polys[m - 1]
             if not p.is_empty:
                 union = p if union is None else shapely.union(union, p)
             if union is None:

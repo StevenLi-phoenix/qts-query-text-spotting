@@ -88,3 +88,23 @@ def corner_errors(pred: np.ndarray, gt: np.ndarray) -> tuple[float, float]:
     e = float(np.linalg.norm(p - g, axis=1).mean() / h)
     e_rot = float(np.linalg.norm(p - np.roll(g, 2, axis=0), axis=1).mean() / h)
     return e, min(e, e_rot)
+
+
+def grow_quad(quad: np.ndarray | Sequence[Sequence[float]], px: float, frac_h: float = 0.0) -> np.ndarray:
+    """Move every side of the quad outwards by ``px + frac_h * height`` (along and across the reading direction).
+
+    Each corner is pushed by ``m`` along both reading axes (the axes are the mean of the opposite edges, so a
+    perspective-distorted quad grows by the same rule). ``px <= 0 and frac_h <= 0`` returns the input array itself
+    (bit-identical, no copy). This is the deployment safety margin of ``qts.track`` (``PostConfig.margin_px``).
+    """
+    q = np.asarray(quad)
+    if px <= 0 and frac_h <= 0:
+        return q
+    q = q.astype(np.float64).reshape(4, 2)
+    ux = (q[1] - q[0] + q[2] - q[3]) / 2
+    uy = (q[3] - q[0] + q[2] - q[1]) / 2
+    h = float(np.linalg.norm(uy))
+    ux = ux / max(float(np.linalg.norm(ux)), 1e-6)
+    uy = uy / max(h, 1e-6)
+    m = px + frac_h * h
+    return q + m * np.stack([-ux - uy, ux - uy, ux + uy, -ux + uy])

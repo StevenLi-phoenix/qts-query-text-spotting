@@ -12,6 +12,12 @@ set (if any) are scored with the same code and the same configuration. Everythin
 * ``<out>/summary.json`` the same numbers machine-readable (plus the verdicts),
 * ``<out>/scores/<set>/<detector>.{json,txt}`` the full ``qts.eval`` reports, ``<out>/final_eval.log`` the log.
 
+Scoring conventions (all detectors, one setting): ``--fuzzy-min-len`` (default 6, 0 = strict) leaves one-edit variants of
+on-screen strings with >= N inked characters out of the false positives (docs/DESIGN.md "模糊匹配") and the report lists
+their hit rate instead; the hard-line table scores only each set's ``hard_queries`` (the hand-labelled ones, see
+``SetSpec``); "targets covered >= 90%" is judged with detections grown outwards by the deployment margin (1 px, the
+``qts.track`` default) and listed bare / +1 px / +2 px.
+
 Operating point: the hard-line numbers are taken at the **fixed score threshold** ``--thr`` (default 0.5, the one the
 in-training evaluation uses) so every detector is judged at one deployable setting; the report also lists the scorer's
 ``best_f1`` threshold and the ``mask`` threshold (highest threshold that still covers >= 99% of the targets with
@@ -51,7 +57,9 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
 from qts.eval import report as rpt
-from qts.eval.metrics import ScoreConfig, score
+from qts.eval.by_query import QueryRow, load_dets, span_stats, summarize
+from qts.eval.fuzzy import variant_hit_stats
+from qts.eval.metrics import ScoreConfig, margin_key, score
 from qts.io import read_index
 
 log = logging.getLogger("final_eval")
@@ -63,8 +71,14 @@ HARD_LINE: tuple[tuple[str, str, str, float], ...] = (
     ("corner_p90", "corner err P90", "<=", 0.20),
     ("f1_gap", "F1@.5 - F1@.7", "<=", 0.05),
     ("jitter_mean", "jitter mean", "<=", 0.02),
-    ("cov_frac", "targets covered >= 90%", ">=", 0.99),
+    ("cov_frac_m1", "targets covered >= 90% (+1 px margin)", ">=", 0.99),
 )
+DEPLOY_MARGIN = 1.0  # px; the hard-line coverage is judged with the boxes grown by this (qts.track PostConfig.margin_px at 720p)
+MARGINS = (1.0, 2.0)  # px; coverage with the grown boxes is listed for these (bare is always there)
+THR_SWEEP = (0.3, 0.4, 0.5)  # thresholds of the target-name table (the masking threshold is chosen there)
+FUZZY_MIN_LEN = 6  # default of --fuzzy-min-len (docs/DESIGN.md "模糊匹配")
+BY_QUERY_MAX_ROWS = 30
+TARGET_NAME = "大汉奸陈睿开拍 现招募大汉三名"  # the one hand-labelled query of the case video (only used in SETS below)
 OPTIONAL_CHECKS = {"jitter_mean"}  # only sets with clip sequences have it; absent = not applicable
 BASE_DEVICE_DEFAULT = "OCR worker default (GPU if usable)"
 # OCR-baseline settings the script passes explicitly (never left to the worker's defaults) and records in the baseline metadata
@@ -91,11 +105,20 @@ class BaselineSpec:
 
 @dataclass(frozen=True)
 class SetSpec:
+    """An eval set. ``hard_queries``: the queries whose ground truth is reliable (hand labelled); the hard-line numbers
+    of the set are taken on these only (empty = every query of the set). The other positives (OCR generated) have boxes
+    that include neighbouring icons: they only appear in the full-set rows of the secondary part, without a verdict."""
+
     name: str
     root: str
     group_by: tuple[str, ...] = ("height",)
     baselines: tuple[BaselineSpec, ...] = ()
     desc: str = ""
+    hard_queries: tuple[str, ...] = ()
+    in_hard_table: bool = True  # False: the set has no hard-line row (its hard queries are scored in another set)
+    auto_gt: bool = False  # the full set also holds OCR-generated positives (unreliable boxes)
+    thr_sweep: bool = False  # extra table of the hard queries at THR_SWEEP thresholds
+    by_query: bool = False  # per-query box table at the end of the report (hard queries, else all)
 
 
 _P2 = "runs/eval_case_p2"
@@ -106,24 +129,39 @@ _P2_BASELINES = (
     BaselineSpec("legacy_v3", pred=f"{_P2}/legacy_v3.jsonl", only_predicted_queries=True, device="legacy OCR + template detector"),
 )
 SETS: tuple[SetSpec, ...] = (
-    SetSpec("case_p2", "data/eval/case_p2", baselines=_P2_BASELINES, desc="case video, hand labelled frames"),
+    SetSpec(
+        "case_p2",
+        "data/eval/case_p2",
+        baselines=_P2_BASELINES,
+        desc="case video, hand labelled target name",
+        hard_queries=(TARGET_NAME,),
+        auto_gt=True,
+        thr_sweep=True,
+        by_query=True,
+    ),
     SetSpec(
         "case_p2_tneg",
         "data/eval/case_p2_tneg",
         baselines=(BaselineSpec("ocr_orig_fuzzy", from_raw=_P2_RAW, generate=True),),
         desc="target string + its near-miss negatives",
+        hard_queries=(TARGET_NAME,),
+        in_hard_table=False,
     ),
     SetSpec(
         "case_p2_neg",
         "data/eval/case_p2_neg",
         baselines=(BaselineSpec("ocr_orig_fuzzy", from_raw=_P2_RAW, generate=True),),
-        desc="many negative queries on the case frames",
+        desc="many negative queries on the case frames (positives besides the target are OCR generated)",
+        hard_queries=(TARGET_NAME,),
+        in_hard_table=False,
+        auto_gt=True,
     ),
     SetSpec(
         "ksp_subs",
         "data/eval/ksp_subs",
         baselines=(BaselineSpec("ocr_orig_fuzzy", generate=True, device="cpu"),),
         desc="subtitle tracking set, 4 clips",
+        by_query=True,
     ),
     SetSpec("synth_heldout", "data/val/synth_heldout", desc="synthetic, held-out fonts / backgrounds"),
     SetSpec("lsvt_1k", "data/eval/lsvt_1k", desc="LSVT scene text"),
@@ -519,6 +557,7 @@ def extract(rep: dict[str, Any], op: str = "fixed") -> dict[str, Any]:
         "jitter_p90": _g(rep, *o, "tracking", "jitter", "p90"),
         "jitter_n": _g(rep, *o, "tracking", "jitter", "n"),
         "cov_frac": _g(rep, *o, "coverage", "frac_ge"),
+        **{f"cov_frac_m{margin_key(m)}": _g(rep, "margins", margin_key(m), "coverage", "frac_ge") for m in MARGINS},
         "cov_mean": _g(rep, *o, "coverage", "mean"),
         "spill": _g(rep, *o, "spill", "ratio"),
         "idf1": _g(rep, *o, "tracking", "idf1"),
@@ -553,7 +592,7 @@ def check_value(key: str, value: float | None) -> bool | None:
         if k == key:
             if value is None:
                 return None if key in OPTIONAL_CHECKS else False
-            return value <= thr + 1e-12 if cmp == "<=" else value >= thr - 1e-12
+            return bool(value <= thr + 1e-12) if cmp == "<=" else bool(value >= thr - 1e-12)  # plain bool: summary.json must not stringify numpy bools
     raise KeyError(key)
 
 
@@ -582,7 +621,8 @@ def cell(row: dict[str, Any], key: str, fmt: Callable[[Any], str] = _n, ok: dict
     return f"{s} {'ok' if c else 'FAIL'}"
 
 
-def hard_table(rows: Sequence[tuple[str, dict[str, Any]]]) -> str:
+def hard_table(rows: Sequence[tuple[str, dict[str, Any]]], verdicts: bool = True) -> str:
+    """Hard-line table. ``verdicts=False``: the same numbers without ok / FAIL / PASS (rows whose ground truth is not reliable)."""
     head = [
         "set",
         "cases / GT",
@@ -592,36 +632,37 @@ def hard_table(rows: Sequence[tuple[str, dict[str, Any]]]) -> str:
         "F1@.5",
         "gap (<=0.05)",
         "jitter mean (<=0.02)",
-        "covered>=90% (>=99%)",
-        "spill",
-        "verdict",
+        "covered>=90% bare (shown only)",
+        f"covered>=90% +{DEPLOY_MARGIN:g} px = deployed margin (>=99%)",
+        "covered>=90% +2 px (shown only)",
+        "spill (bare)",
     ]
-    out = ["| " + " | ".join(head) + " |", "|" + "|".join(["---"] + ["---:"] * (len(head) - 2) + ["---"]) + "|"]
+    if verdicts:
+        head.append("verdict")
+    out = ["| " + " | ".join(head) + " |", "|" + "|".join(["---"] + ["---:"] * (len(head) - (2 if verdicts else 1))) + ("|---|" if verdicts else "|")]
     for label, r in rows:
         v = verdict(r)
-        c = v["checks"]
+        c = v["checks"] if verdicts else None
         jit = cell(r, "jitter_mean", _n, c)
         if r.get("jitter_n"):
             jit += f" (n={r['jitter_n']})"
-        out.append(
-            "| "
-            + " | ".join(
-                [
-                    label,
-                    f"{r.get('n_cases')} / {r.get('n_gt')}",
-                    cell(r, "corner_mean", _n, c),
-                    cell(r, "corner_p90", _n, c),
-                    _n(r.get("f1_70")),
-                    _n(r.get("f1_50")),
-                    cell(r, "f1_gap", _n, c),
-                    jit,
-                    cell(r, "cov_frac", _pct, c),
-                    _pct(r.get("spill")),
-                    "PASS" if v["pass"] else f"FAIL ({v['n_fail']})",
-                ]
-            )
-            + " |"
-        )
+        cells = [
+            label,
+            f"{r.get('n_cases')} / {r.get('n_gt')}",
+            cell(r, "corner_mean", _n, c),
+            cell(r, "corner_p90", _n, c),
+            _n(r.get("f1_70")),
+            _n(r.get("f1_50")),
+            cell(r, "f1_gap", _n, c),
+            jit,
+            _pct(r.get("cov_frac")),
+            cell(r, "cov_frac_m1", _pct, c),
+            _pct(r.get("cov_frac_m2")),
+            _pct(r.get("spill")),
+        ]
+        if verdicts:
+            cells.append("PASS" if v["pass"] else f"FAIL ({v['n_fail']})")
+        out.append("| " + " | ".join(cells) + " |")
     return "\n".join(out)
 
 
@@ -701,7 +742,7 @@ def compare_table(entries: Sequence[tuple[str, dict[str, Any], str]]) -> str:
         "AP@.5",
         "AP@.7",
         "jitter mean",
-        "covered>=90%",
+        f"covered>=90% bare / +{DEPLOY_MARGIN:g} px",
         "spill",
         "IDF1",
         "neg FPR",
@@ -723,7 +764,7 @@ def compare_table(entries: Sequence[tuple[str, dict[str, Any], str]]) -> str:
                     _n(r.get("ap50")),
                     _n(r.get("ap70")),
                     _n(r.get("jitter_mean")),
-                    _pct(r.get("cov_frac")),
+                    f"{_pct(r.get('cov_frac'))} / {_pct(r.get('cov_frac_m1'))}",
                     _pct(r.get("spill")),
                     _n(r.get("idf1")),
                     _pct(r.get("query_fpr")),
@@ -735,11 +776,74 @@ def compare_table(entries: Sequence[tuple[str, dict[str, Any], str]]) -> str:
     return "\n".join(out)
 
 
+def thr_table(rows: Sequence[tuple[float, dict[str, Any]]]) -> str:
+    """Hard queries at several score thresholds (the masking threshold is picked here)."""
+    head = ["tau", "P@.5", "R@.5", "F1@.5", "F1@.7", "covered>=90% bare", f"+{MARGINS[0]:g} px", f"+{MARGINS[1]:g} px", "spill (bare)"]
+    out = ["| " + " | ".join(head) + " |", "|" + "|".join(["---:"] * len(head)) + "|"]
+    for tau, r in rows:
+        cells = [_n(tau, 2), *(_n(r.get(k)) for k in ("p50", "r50", "f1_50", "f1_70"))]
+        cells += [_pct(r.get("cov_frac")), _pct(r.get("cov_frac_m1")), _pct(r.get("cov_frac_m2")), _pct(r.get("spill"))]
+        out.append("| " + " | ".join(cells) + " |")
+    return "\n".join(out)
+
+
+def variant_table(items: Sequence[tuple[str, dict[str, dict[str, Any]]]]) -> str:
+    """``items``: (set, {detector: variant_hit_stats}); one row per set and neg_kind of the variants."""
+    dets: list[str] = []
+    for _, d in items:
+        for k in d:
+            if k not in dets:
+                dets.append(k)
+    head = ["set", "variant kind", *dets]
+    out = ["| " + " | ".join(head) + " |", "|" + "|".join(["---", "---"] + ["---:"] * len(dets)) + "|"]
+
+    def one(st: dict[str, Any] | None) -> str:
+        return "-" if not st or not st.get("n") else f"{_pct(st['rate'])} ({st['hit']}/{st['n']})"
+
+    for sname, d in items:
+        out.append("| " + " | ".join([sname, "**all**", *(one(d.get(k)) for k in dets)]) + " |")
+        kinds = sorted({k for st in d.values() for k in st.get("by_kind", {})})
+        for kind in kinds:
+            out.append("| " + " | ".join(["", kind, *(one((d.get(k) or {}).get("by_kind", {}).get(kind)) for k in dets)]) + " |")
+    return "\n".join(out)
+
+
+def by_query_table(rows: Sequence[QueryRow], cov_deploy: dict[str, float | None], total: dict[str, Any], max_rows: int = BY_QUERY_MAX_ROWS) -> str:
+    """Per-query box table (``qts.eval.by_query``): signed edge offsets in text heights, positive = outwards for
+    right / bottom, inwards for left / top."""
+    head = [
+        "query", "n", "missed", "mean coverage", "covered>=90% (of all n)", f"covered>=90% +{DEPLOY_MARGIN:g} px",
+        "text inside box (prec)", "height px", "left", "right", "top", "bottom",
+    ]  # fmt: skip
+    out = ["| " + " | ".join(head) + " |", "|" + "|".join(["---"] + ["---:"] * (len(head) - 1)) + "|"]
+    for r in rows[:max_rows]:
+        q = r.query if len(r.query) <= 30 else r.query[:29] + "…"
+        if r.cov is None:
+            out.append(f"| {q} | {r.n} | {r.miss} (all) | - | - | - | - | - | - | - | - | - |")
+            continue
+        out.append(
+            "| " + " | ".join(
+                [q, str(r.n), str(r.miss), _n(r.cov, 2), _pct(r.cov_ge), _pct(cov_deploy.get(r.query)), _n(r.prec, 2), _n(r.h, 0),
+                 *(f"{v:+.2f}" for v in (r.left, r.right, r.top, r.bottom))]
+            ) + " |"
+        )  # fmt: skip
+    if len(rows) > max_rows:
+        out.append(f"| ({len(rows) - max_rows} more queries, in summary.json) |" + " |" * (len(head) - 1))
+    out.append(
+        f"| **total** | {total['n']} | {round(total['n'] * (1 - total['hit']))} | | {_pct(total['cov_ge'])} | {_pct(total.get('cov_ge_deploy'))} |" + " |" * (len(head) - 6)
+    )
+    return "\n".join(out)
+
+
 @dataclass
 class SetResult:
     spec: SetSpec
-    row: dict[str, Any] | None = None  # model metrics at the fixed op
+    row: dict[str, Any] | None = None  # model metrics at the fixed op, on the hard queries of the set (all queries when none)
+    full_row: dict[str, Any] | None = None  # same on every query of the set (differs from ``row`` only with hard_queries)
     extra: dict[str, Any] = field(default_factory=dict)
+    variants: dict[str, dict[str, Any]] = field(default_factory=dict)  # detector -> fuzzy-variant hit rate
+    thr_rows: list[tuple[float, dict[str, Any]]] = field(default_factory=list)  # hard queries at THR_SWEEP thresholds
+    by_query: dict[str, Any] | None = None  # per-query box rows
     verdict: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
     score_json: str = ""
@@ -754,10 +858,18 @@ def model_device_label(meta: dict[str, Any]) -> str:
     return f"{dev}, {meta.get('threads')} threads" if dev == "cpu" and meta.get("threads") else str(dev)
 
 
+def _label(r: SetResult) -> str:
+    """Row label of a set: the hard-query rows say so."""
+    if r.spec.hard_queries and r.spec.in_hard_table:
+        return f"{r.spec.name} (hand-labelled target name)" if r.spec.auto_gt else f"{r.spec.name} (hard-line queries)"
+    return r.spec.name
+
+
 def build_report(
-    name: str, args: dict[str, Any], model_cfg: dict[str, Any], results: Sequence[SetResult], thr: float
+    name: str, args: dict[str, Any], model_cfg: dict[str, Any], results: Sequence[SetResult], thr: float, fuzzy_min_len: int = FUZZY_MIN_LEN
 ) -> str:
     ok = [r for r in results if r.row]
+    hard = [r for r in ok if r.spec.in_hard_table]
     L: list[str] = []
     L.append(f"# Final evaluation: {name}")
     L.append("")
@@ -775,6 +887,25 @@ def build_report(
         "thresholds are listed in table 2. Metrics are those of `qts.eval.metrics` (instance level, all queries pooled, "
         "IoU 0.5 matching for corner error / jitter; corner error and jitter in units of the target text height)."
     )
+    if fuzzy_min_len > 0:
+        L.append(
+            f"- **fuzzy-matching convention (user decision, docs/DESIGN.md section 1): `--fuzzy-min-len {fuzzy_min_len}`** for the model and every "
+            f"baseline. A query that differs from an on-screen string by one edit (substitute / confusable / swap / insert / delete) and has "
+            f">= {fuzzy_min_len} inked characters is wanted to hit: it is **left out of the false positives** and its hit rate is reported "
+            "in section 3 (\"variant hit rate\"). Shorter variants, shuffles, other-image and random strings, and `multi_edit` strings stay negatives."
+        )
+    else:
+        L.append("- **strict convention (`--fuzzy-min-len 0`)**: every one-edit variant of an on-screen string counts as a negative query; there is no variant hit-rate table.")
+    L.append(
+        f"- **coverage convention**: \"covered >= 90%\" is shown with the bare boxes, with the boxes grown outwards by {MARGINS[0]:g} px and by "
+        f"{MARGINS[1]:g} px (the masking step `qts.track` grows by `margin_px`, {DEPLOY_MARGIN:g} px at 720p, so **the verdict uses the +{DEPLOY_MARGIN:g} px column**); "
+        "corner error, F1, jitter, IDF1 and the mask threshold's matching stay on the bare boxes."
+    )
+    hq = [(r.spec.name, r.spec.hard_queries) for r in results if r.spec.hard_queries]
+    if hq:
+        L.append("- **hard-line queries** (hand-labelled ground truth; per-set setting `SetSpec.hard_queries`, empty = all queries of the set):")
+        for sname, qs in hq:
+            L.append(f"    - `{sname}`: " + ", ".join(f"`{q}`" for q in qs))
     L.append("")
     L.append("## 1. Hard line: boxes must hug the text")
     L.append("")
@@ -782,37 +913,61 @@ def build_report(
         "A cell reads `value ok|FAIL` against the line. corner error = mean distance of matched corners (IoU >= 0.5) / text height; "
         "F1 gap = F1@IoU0.5 - F1@IoU0.7; jitter = frame-to-frame corner displacement minus GT motion, tracked GT in consecutive "
         "frames only (n/a without clip sequences); covered = share of GT boxes whose area is >= 90% covered by the kept "
-        "predictions; spill = predicted area outside every GT box. A missing value on a required metric counts as FAIL."
+        f"predictions (union), bare / grown by {MARGINS[0]:g} px / grown by {MARGINS[1]:g} px, only the +{DEPLOY_MARGIN:g} px column is judged; "
+        "spill = predicted area outside every GT box (bare boxes). A missing value on a required metric counts as FAIL. "
+        "The case video is scored on its hand-labelled target name only (the other positives of that set are OCR generated, see section 3)."
     )
     L.append("")
-    L.append(hard_table([(r.spec.name, r.row) for r in ok]) if ok else "(no set evaluated)")
+    L.append(hard_table([(_label(r), r.row) for r in hard]) if hard else "(no set evaluated)")
     L.append("")
     L.append("## 2. Detection quality and operating points")
     L.append("")
-    L.append(
-        prf_table([(r.spec.name, r.row, r.extra) for r in ok])
-        if ok
-        else "-"
-    )
+    L.append(prf_table([(_label(r), r.row, r.extra) for r in hard]) if hard else "-")
     L.append("")
     L.append(
-        "`mask tau` = highest threshold at which >= 99% of the GT boxes are covered >= 90% (n/r: not reachable, best share shown); "
+        "`mask tau` = highest threshold at which >= 99% of the GT boxes are covered >= 90% (bare boxes; n/r: not reachable, best share shown); "
         "`mask covered` / `mask spill` are measured at that threshold."
     )
     L.append("")
+    for r in ok:
+        if r.thr_rows:
+            L.append(f"### {r.spec.name}: hard queries at other thresholds (choose the masking threshold here)")
+            L.append("")
+            L.append(thr_table(r.thr_rows))
+            L.append("")
+            L.append("P / R / F1 at IoU 0.5 (F1 also at 0.7); the three coverage columns are the shares of target boxes covered >= 90% by the kept detections, bare and grown.")
+            L.append("")
     L.append("## 3. Secondary")
     L.append("")
-    L.append("### Negative-query false-positive rate by `neg_kind` (query level, fixed tau)")
+    var_items = [(r.spec.name, r.variants) for r in ok if any(st.get("n") for st in r.variants.values())]
+    L.append("### Variant hit rate (wanted behaviour: higher = closer to the user's intent; not a false-positive rate)")
     L.append("")
-    L.append(negkind_table([(r.spec.name, r.row) for r in ok]))
+    if fuzzy_min_len <= 0:
+        L.append("(strict convention: variants are negatives, see the neg_kind table)")
+    elif var_items:
+        L.append(
+            f"One-edit variants (>= {fuzzy_min_len} inked characters) of strings that are on screen in the same frame, left out of the false positives by "
+            f"`--fuzzy-min-len {fuzzy_min_len}`; **hit = the detector outputs a detection with score >= tau = {thr} for the variant** "
+            "(any box on the frame, location not checked). A high number means the detector also marks near-identical strings, which is intended."
+        )
+        L.append("")
+        L.append(variant_table(var_items))
+    else:
+        L.append("(no variant queries in the evaluated sets)")
+    L.append("")
+    L.append("### Negative-query false-positive rate by `neg_kind` (query level, fixed tau, true negatives only)")
+    L.append("")
+    if fuzzy_min_len > 0:
+        L.append(
+            f"Variant kinds (`substitute`, `confusable`, `swap`, `insert`, `delete`) appear here only for variants shorter than {fuzzy_min_len} inked "
+            "characters (a short word with one wrong character is another word); the longer ones are in the table above."
+        )
+        L.append("")
+    L.append(negkind_table([(r.spec.name, r.full_row or r.row) for r in ok]))
     L.append("")
     L.append("### IDF1, speed")
     L.append("")
-    L.append(
-        secondary_table([(r.spec.name, r.row, model_device_label(r.meta)) for r in ok])
-        if ok
-        else "-"
-    )
+    L.append(secondary_table([(_label(r), r.row, model_device_label(r.meta)) for r in ok]) if ok else "-")
     L.append("")
     L.append(
         "ms / frame = whole frame including all its queries (backbone + alignment/decoding of every query of the set, query "
@@ -822,13 +977,46 @@ def build_report(
     L.append("")
     L.append(f"Timing basis: {TIMING_BASIS}. The warm-up frame's query strings are encoded before timing starts.")
     L.append("")
+    full = [r for r in ok if r.spec.hard_queries]
+    if full:
+        L.append("### Full-set rows (every query of the set; no verdict)")
+        L.append("")
+        L.append(
+            "Same columns as section 1 but over **all** queries of the set. "
+            + "Sets marked *OCR-generated GT*: besides the hand-labelled target, their positive queries come from the OCR baseline pipeline "
+            "(`meta.extra_queries = ocr_auto`, not human reviewed); the boxes include the icon next to the name, so corner error, F1 "
+            "and coverage of these rows are unreliable and favour the OCR pipeline that made them. They are listed for completeness, never judged."
+        )
+        L.append("")
+        rows = []
+        for r in full:
+            rows.append((f"{r.spec.name} ({'OCR-generated GT, unreliable' if r.spec.auto_gt else 'all positives hand-labelled'})", r.full_row or r.row))
+            for bname, b in r.baselines.items():
+                if b.get("full_row"):
+                    rows.append((f"{r.spec.name} / {bname}", b["full_row"]))
+        L.append(hard_table(rows, verdicts=False))
+        L.append("")
+    for r in ok:
+        if r.by_query:
+            bq = r.by_query
+            L.append(f"### Per-query box quality: {r.spec.name} ({bq['what']}, tau {thr}, best single detection per GT span)")
+            L.append("")
+            L.append(
+                "n = GT spans; missed = spans without any overlapping detection; text inside box = share of the detection area inside the GT box; "
+                "left / right / top / bottom = signed offsets of the box edges from the GT edges in text heights (reading direction; "
+                "positive left / top = box starts later / lower than the text, positive right / bottom = box extends beyond the text end / downwards). "
+                "Computed with `qts.eval.by_query` (the engine of `tools/diag/by_query.py`)."
+            )
+            L.append("")
+            L.append(by_query_table([QueryRow(**d) for d in bq["rows"]], bq["cov_deploy"], bq["total"]))
+            L.append("")
     L.append("## 4. Against the OCR-pipeline baselines (same scorer, same tau, same query set)")
     L.append("")
     any_base = False
     for r in results:
         if not r.row:
             continue
-        L.append(f"### {r.spec.name}")
+        L.append(f"### {_label(r)}")
         L.append("")
         if not r.baselines:
             note = "; ".join(f"{k}: {v}" for k, v in r.baseline_notes.items()) or "no OCR baseline run for this set"
@@ -836,6 +1024,12 @@ def build_report(
             L.append("")
             continue
         any_base = True
+        if r.spec.hard_queries and r.spec.in_hard_table:
+            L.append("Scored on the hard-line queries only (the OCR-generated ground truth of the other queries comes from the OCR pipeline itself).")
+            L.append("")
+        elif r.spec.auto_gt:
+            L.append("Over every query of the set, whose positives besides the target are OCR generated: the OCR baseline is advantaged here, for reference only.")
+            L.append("")
         ent: list[tuple[str, dict[str, Any], str]] = [(name, r.row, model_device_label(r.meta))]
         for bname, b in r.baselines.items():
             if b.get("restricted_model_row") is not None:
@@ -859,13 +1053,21 @@ def build_report(
         L.append("")
     L.append("## Files")
     L.append("")
-    L.append("- `summary.json`: every number above plus verdicts; `scores/<set>/<detector>.json|txt`: full scorer reports; `preds/<set>.jsonl`: model predictions (+ `.meta.json`); `final_eval.log`.")
+    L.append("- `summary.json`: every number above plus verdicts; `scores/<set>/<detector>.json|txt`: full scorer reports (`<detector>__hard` = hard queries only, `__hard_thr<tau>` = threshold table); `preds/<set>.jsonl`: model predictions (+ `.meta.json`); `final_eval.log`.")
     return "\n".join(L) + "\n"
 
 
 # ------------------------------------------------------------------------------------------------ driver
 def score_pred(
-    spec: SetSpec, pred: Path, name: str, out_dir: Path, thr: float, limit: int | None, only_predicted: bool = False, only_queries: Sequence[str] = ()
+    spec: SetSpec,
+    pred: Path,
+    name: str,
+    out_dir: Path,
+    thr: float,
+    limit: int | None,
+    only_predicted: bool = False,
+    only_queries: Sequence[str] = (),
+    fuzzy_min_len: int = FUZZY_MIN_LEN,
 ) -> dict[str, Any]:
     cfg = ScoreConfig(
         tau=thr,
@@ -874,6 +1076,8 @@ def score_pred(
         limit=limit,
         only_predicted_queries=only_predicted,
         only_queries=tuple(only_queries),
+        fuzzy_min_len=fuzzy_min_len,
+        extra_margins=MARGINS,
     )
     t0 = time.time()
     rep = score(_abs(spec.root), pred, cfg)
@@ -882,8 +1086,31 @@ def score_pred(
     stem = name.replace("/", "_")
     (d / f"{stem}.json").write_text(json.dumps(rep, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     (d / f"{stem}.txt").write_text(rpt.format_report(rep) + "\n", encoding="utf-8")
-    log.info("[%s] scored %s in %.1fs", spec.name, name, time.time() - t0)
+    log.info("[%s] scored %s in %.1fs (fuzzy_min_len %d, %d query filter)", spec.name, name, time.time() - t0, fuzzy_min_len, len(only_queries))
     return rep
+
+
+def _restrict(spec: SetSpec) -> tuple[str, ...]:
+    """Queries the hard-line numbers of ``spec`` are taken on (empty = all)."""
+    return spec.hard_queries if spec.in_hard_table else ()
+
+
+def by_query_block(spec: SetSpec, pred: Path, thr: float, limit: int | None) -> dict[str, Any]:
+    """Per-query box rows of the model on ``spec`` (hard queries, else all) at the fixed threshold, plus the coverage with the deployment margin."""
+    items = list(read_index(_abs(spec.root)))
+    items = items[:limit] if limit else items
+    dets = load_dets(pred)
+    qs = list(spec.hard_queries) or None
+    rows, tot = summarize(span_stats(items, dets, thr, 0.0, 0.0, qs))
+    rows_m, tot_m = summarize(span_stats(items, dets, thr, DEPLOY_MARGIN, 0.0, qs))
+    tot["cov_ge_deploy"] = tot_m["cov_ge"]
+    return {
+        "what": "hand-labelled target name" if qs else "all queries",
+        "thr": thr,
+        "rows": [asdict(r) for r in rows],
+        "cov_deploy": {r.query: r.cov_ge for r in rows_m},
+        "total": tot,
+    }
 
 
 def evaluate_set(
@@ -896,18 +1123,39 @@ def evaluate_set(
 ) -> SetResult:
     res = SetResult(spec)
     limit = a.limit or None
+    fz = a.fuzzy_min_len
+    hq = _restrict(spec)
     try:
         pred, meta = predict_with_cache(runner, spec, out_dir, ckpt_id, limit, a.force)
         meta = {**meta, "threads": a.threads}
         res.meta = meta
-        rep = score_pred(spec, pred, model_label, out_dir, a.thr, limit)
-        res.row, res.extra = extract(rep), extra_ops(rep)
+        rep = score_pred(spec, pred, model_label, out_dir, a.thr, limit, fuzzy_min_len=fz)
+        res.full_row, res.extra = extract(rep), extra_ops(rep)
+        if hq:  # hard-line numbers on the hand-labelled queries only
+            hrep = score_pred(spec, pred, f"{model_label}__hard", out_dir, a.thr, limit, only_queries=hq, fuzzy_min_len=fz)
+            res.row, res.extra = extract(hrep), extra_ops(hrep)
+            res.score_json = str((out_dir / "scores" / spec.name / f"{model_label}__hard.json").relative_to(out_dir))
+        else:
+            res.row = res.full_row
+            res.score_json = str((out_dir / "scores" / spec.name / f"{model_label}.json").relative_to(out_dir))
         res.verdict = verdict(res.row)
-        res.score_json = str((out_dir / "scores" / spec.name / f"{model_label}.json").relative_to(out_dir))
+        res.variants[model_label] = variant_hit_stats(_abs(spec.root), pred, a.thr, fz, limit)
     except Exception as exc:
         log.error("[%s] model evaluation failed: %s\n%s", spec.name, exc, traceback.format_exc())
         res.error = f"{type(exc).__name__}: {exc}"
         return res
+    if spec.thr_sweep and hq:
+        try:
+            for t in THR_SWEEP:
+                trep = score_pred(spec, pred, f"{model_label}__hard_thr{t:g}", out_dir, t, limit, only_queries=hq, fuzzy_min_len=fz)
+                res.thr_rows.append((t, extract(trep)))
+        except Exception as exc:
+            log.error("[%s] threshold table failed: %s\n%s", spec.name, exc, traceback.format_exc())
+    if spec.by_query:
+        try:
+            res.by_query = by_query_block(spec, pred, a.thr, limit)
+        except Exception as exc:
+            log.error("[%s] per-query table failed: %s\n%s", spec.name, exc, traceback.format_exc())
     if a.no_baselines:
         return res
     base_dir = _abs(a.baseline_dir)
@@ -918,13 +1166,18 @@ def evaluate_set(
             if bp is None:
                 res.baseline_notes[b.name] = note or "no prediction available (not run)"
                 continue
-            brep = score_pred(spec, bp, b.name, out_dir, a.thr, limit, only_predicted=b.only_predicted_queries)
+            op = b.only_predicted_queries
+            brep = score_pred(spec, bp, b.name, out_dir, a.thr, limit, only_predicted=op, fuzzy_min_len=fz)
+            full_row = extract(brep)
+            if hq:
+                brep = score_pred(spec, bp, f"{b.name}__hard", out_dir, a.thr, limit, only_predicted=op, only_queries=hq, fuzzy_min_len=fz)
             entry: dict[str, Any] = {
                 "row": extract(brep),
+                "full_row": full_row if hq else None,
                 "extra": extra_ops(brep),
                 "device": b.device,
                 "pred": str(bp),
-                "only_predicted_queries": b.only_predicted_queries,
+                "only_predicted_queries": op,
             }
             if baseline_meta_path(bp).exists():
                 entry["meta"] = json.loads(baseline_meta_path(bp).read_text())
@@ -933,12 +1186,14 @@ def evaluate_set(
                 t = json.loads(tj.read_text())
                 if t.get("device"):
                     entry["device"] = f"cpu, {t['threads']} threads" if t.get("device") == "cpu" and t.get("threads") else t["device"]
-            if b.only_predicted_queries:
-                queries = sorted({k[1] for k in prediction_pairs(bp)})
+            if op:
+                queries = sorted({k[1] for k in prediction_pairs(bp)} & (set(hq) if hq else {k[1] for k in prediction_pairs(bp)}))
                 entry["n_queries"] = len(queries)
-                mrep = score_pred(spec, pred, f"{model_label}__only_{b.name}_queries", out_dir, a.thr, limit, only_queries=queries)
+                mrep = score_pred(spec, pred, f"{model_label}__only_{b.name}_queries", out_dir, a.thr, limit, only_queries=queries, fuzzy_min_len=fz)
                 entry["restricted_model_row"] = extract(mrep)
                 res.baseline_notes[b.name] = f"scored on the {len(queries)} query string(s) it knows; the model is re-scored on the same strings for a like-for-like row"
+            else:  # a detector that knows a few strings only has no say about variants of the others
+                res.variants[b.name] = variant_hit_stats(_abs(spec.root), bp, a.thr, fz, limit)
             res.baselines[b.name] = entry
         except Exception as exc:
             log.error("[%s] baseline %s failed: %s\n%s", spec.name, b.name, exc, traceback.format_exc())
@@ -956,6 +1211,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--limit", type=int, default=0, help="only the first N frames of every set (smoke test)")
     ap.add_argument("--force", action="store_true", help="redo the model predictions even when complete")
     ap.add_argument("--thr", type=float, default=0.5, help="fixed score threshold of the hard-line numbers (default 0.5)")
+    ap.add_argument(
+        "--fuzzy-min-len",
+        type=int,
+        default=FUZZY_MIN_LEN,
+        help="one-edit variants of on-screen strings with at least this many inked characters are wanted hits, not false "
+        f"positives (docs/DESIGN.md fuzzy matching); their hit rate is reported separately. Same value for the model and all "
+        f"baselines; 0 = strict, every variant is a negative (default {FUZZY_MIN_LEN})",
+    )
     ap.add_argument("--threads", type=int, default=4, help="CPU threads of this process and of the OCR worker (default 4)")
     ap.add_argument("--config", default=None, help="training config.yaml for decode / scales (default: <ckpt dir>/config.yaml, else the one stored in the checkpoint)")
     ap.add_argument("--min-score", type=float, default=None, help="override decode min_score")
@@ -1012,22 +1275,32 @@ def run(a: argparse.Namespace, runner: Any | None = None) -> int:
     ckpt_id = _ckpt_id(ckpt)
     t0 = time.time()
     results = [evaluate_set(SET_BY_NAME[n], runner, ckpt_id, a, out_dir, a.name) for n in names]
-    args_d = {"ckpt": a.ckpt, "device": a.device, "threads": a.threads, "limit": a.limit or None, "ocr_device": "gpu" if a.ocr_gpu else "cpu"}
-    md = build_report(a.name, args_d, runner.config(), results, a.thr)
+    args_d = {"ckpt": a.ckpt, "device": a.device, "threads": a.threads, "limit": a.limit or None, "ocr_device": "gpu" if a.ocr_gpu else "cpu", "fuzzy_min_len": a.fuzzy_min_len}
+    md = build_report(a.name, args_d, runner.config(), results, a.thr, a.fuzzy_min_len)
     (out_dir / "report.md").write_text(md, encoding="utf-8")
     summary = {
         "name": a.name,
         "created": datetime.now().isoformat(timespec="seconds"),
         "args": args_d,
         "tau": a.thr,
+        "fuzzy_min_len": a.fuzzy_min_len,
+        "deploy_margin_px": DEPLOY_MARGIN,
+        "margins_px": list(MARGINS),
         "model": runner.config(),
         "timing_basis": TIMING_BASIS,
         "hard_line": [{"key": k, "label": lab, "cmp": c, "thr": t} for k, lab, c, t in HARD_LINE],
         "sets": {
             r.spec.name: {
                 "root": r.spec.root,
+                "hard_queries": list(r.spec.hard_queries),
+                "in_hard_table": r.spec.in_hard_table,
+                "auto_gt": r.spec.auto_gt,
                 "error": r.error,
                 "metrics": r.row,
+                "metrics_full_set": r.full_row,
+                "variant_hits": r.variants,
+                "threshold_table": [{"tau": t, **row} for t, row in r.thr_rows],
+                "by_query": r.by_query,
                 "operating_points": r.extra,
                 "verdict": r.verdict,
                 "meta": r.meta,
