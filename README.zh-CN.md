@@ -4,7 +4,7 @@
 
 QTS（Query-conditioned Text Spotting）是一个单段端到端模型：输入视频帧和一个查询字符串，输出该字符串在画面上每次出现的四角点框、分数和跨帧轨迹。模型从头训练，不加载任何外部预训练权重，训练数据以合成为主，真实录像只做评测。
 
-用途是对指定文字打码或替换：屏蔽录像里的玩家名，或者给被作者做过动画（甩飞、旋转、缩放、透视）的字幕嵌字翻译，逐帧拿到原文的四角点后把译文贴回去。规格和取舍见 `docs/DESIGN.md`，项目约定见 `CLAUDE.md`，变更见 `CHANGELOG.md`。
+用途是对指定文字打码或替换：屏蔽录像里的玩家名，或者给被作者做过动画（甩飞、旋转、缩放、透视）的字幕嵌字翻译，逐帧拿到原文的四角点后把译文贴回去。规格和取舍见 `docs/DESIGN.md`，变更见 `CHANGELOG.md`。
 
 ## 目录
 
@@ -126,7 +126,7 @@ python -m qts.infer --ckpt runs/qts_s3/best.pt --root data/eval/ksp_subs --out /
 
 ## 训练
 
-训练在 GPU 机器上跑（规格里的训练机是 RTX 4070 Ti SUPER 16GB）；长训练进程启动后按 `CLAUDE.md` 的约定防自动挂起。
+训练在一台有 16 GB 显存 NVIDIA GPU 的机器上跑；长训练进程启动后要防止机器自动挂起。
 
 ### 数据准备
 
@@ -330,6 +330,12 @@ docs/DESIGN.md        设计规格
 CHANGELOG.md          变更记录
 data/ runs/ assets/   数据、训练产物、案例素材（不进 git）
 ```
+
+## 致谢
+
+- 模型设计、训练与评测：借助 Claude Fable 5.2（Anthropic）和 Gemini（Google）两个编程 agent 完成。
+- 宣传片（脚本、画面、配音、音乐）：Claude Opus 5.5（Anthropic）。
+- 素材：Kerbas 的 KSP 视频《Can you Beat KSP Science Mode in 10 Kerbal Days?》（YouTube）；War Thunder 游戏录像（Gaijin Entertainment），只用于评测。
 
 ## 许可证
 

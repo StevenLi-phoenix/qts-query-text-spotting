@@ -11,9 +11,8 @@ polygons that follow the text, so you can mask exactly that text, or paste a tra
 at the same position, size, angle and perspective.
 
 It was built for a concrete failure: a game recording was rejected three times by a video platform's moderation for a
-banned player name, and general-purpose OCR kept missing
-the name on blurred, overlapping and fast-moving 3D name plates. QTS replaces
-"read everything, then search" with "look for this string", trained from scratch, and runs on the Neural
+banned player name that general-purpose OCR kept missing on blurred, overlapping and fast-moving 3D name plates.
+QTS replaces "read everything, then search" with "look for this string", trained from scratch, and runs on the Neural
 Engine of a Mac mini M4.
 
 ## Results
@@ -30,8 +29,7 @@ substring matching) is scored by the same code.
 | Corner error, mean / P90 (× text height), recording · subtitles | 0.098 / 0.149 · 0.089 / 0.151 | — |
 | Latency per frame | **14 ms** (Mac mini M4 Neural Engine) | ~150 ms (GPU) |
 
-- Model: 5.6M parameters, trained from scratch (no pretrained weights) on one RTX 4070 Ti SUPER for 180k steps;
-  about 26 hours from the first commit to the final weights.
+- Model: 5.6M parameters, trained from scratch (no pretrained weights) for 180k steps on synthetic data only.
 - Deployment: a whole word list is compiled into one Core ML graph (the frame encoder runs once, every query head
   stays on the Neural Engine): 1 query 22.5 ms per frame including I/O, 45 queries 210 ms (PyTorch on MPS: ~520 ms).
 - Limits, measured: screen UI text and subtitles only. Street-scene and document text (LSVT, ICDAR 2015, HierText) is
@@ -98,6 +96,13 @@ docs/DESIGN.md  specification
 
 Data, weights and run outputs are not in git; weights, training logs, evaluation reports and labels are archived on
 [Hugging Face](https://huggingface.co/Steven10429/qts-query-text-spotting).
+
+## Credits
+
+- Model design, training and evaluation: built with Claude Fable 5.2 (Anthropic) and Gemini (Google) as coding agents.
+- Promo films (script, graphics, narration, music): Claude Opus 5.5 (Anthropic).
+- Footage: "Can you Beat KSP Science Mode in 10 Kerbal Days?" by Kerbas (YouTube); War Thunder gameplay (Gaijin
+  Entertainment), evaluation only.
 
 ## License
 

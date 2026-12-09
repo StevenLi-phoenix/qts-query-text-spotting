@@ -673,7 +673,7 @@ class Data(Scene):
         self.t_codec = self.at("d2")
         self.t_h264 = self.word("d2", "H 264" if self.voice.lang == "en" else "H 264")
         self.t_train = self.at("d3") - 0.3
-        self.t_commit = self.word("d3", "Twenty-six" if self.voice.lang == "en" else "从第一个")
+        self.t_synth = self.word("d3", "synthetic" if self.voice.lang == "en" else "合成")
         self.sfx = [(0.2, "whoosh", 0.4), (self.t_codec - 0.2, "whoosh", 0.45), (self.t_h264, "glitch", 0.6),
                     (self.t_train, "whoosh", 0.4), (self.t_train + 0.4, "riser", 0.35)]
 
@@ -795,11 +795,11 @@ class Data(Scene):
         kit.text(c, "0", gx0 - 14, ey0 + eh + 5, kit.font("mono", 14), DIM, da, align="r")
         kit.text(c, "1", gx0 - 14, ey0 + 5, kit.font("mono", 14), DIM, da, align="r")
         # stat tiles
-        tiles = [("180,000", x.L("steps", "步")), ("13 h", x.L("final run", "最终一轮")),
-                 ("1×", "RTX 4070 Ti SUPER"), ("26 h", x.L("first commit → final weights", "第一个提交 → 最终权重"))]
+        tiles = [("180,000", x.L("steps", "步")), (x.L("5.6 M", "560 万"), x.L("parameters", "参数")),
+                 ("0", x.L("pretrained weights", "预训练权重")), ("100 %", x.L("synthetic training data", "合成训练数据"))]
         for k, (n, s) in enumerate(tiles):
             tk = self.t_train + 0.6 + 0.35 * k
-            if k == 3: tk = self.t_commit
+            if k == 3: tk = self.t_synth
             pk = kit.ease_out((t - tk) / 0.45)
             if pk <= 0: continue
             yy = 170 + k * 162
@@ -1258,16 +1258,43 @@ class Outro(Scene):
             kit.text(c, n, W / 2 - 40, yy, kit.font("semi", 24), MUTED, la, align="r")
             kit.text(c, u, W / 2 - 10, yy, kit.font("mono", 26), CYAN, la)
         kit.text(c, "Steven Li", W / 2, 800, kit.font("semi", 30), INK, kit.ramp(t, 1.8, 2.4) * out, align="c", tracking=0.3)
-        cr = [x.L("Footage: War Thunder gameplay recording (Gaijin Entertainment); the banned name is masked or blurred in every frame.",
-                  "素材：War Thunder 游戏录像（Gaijin Entertainment），违规玩家名在每一帧都已打码或模糊。"),
-              x.L("KSP video “Can you Beat KSP Science Mode in 10 Kerbal Days ?” by Kerbas (YouTube J6ZHrNRN6UQ).",
-                  "KSP 视频 “Can you Beat KSP Science Mode in 10 Kerbal Days ?”，作者 Kerbas（YouTube J6ZHrNRN6UQ）。"),
-              x.L("Narration: Microsoft Edge neural TTS. Music and sound: synthesized for this video.",
-                  "旁白：Microsoft Edge 神经网络语音。音乐与音效：为本片程序合成。")]
-        ca = kit.ramp(t, self.end("j1") + 0.5, self.end("j1") + 1.1) * out
-        for k, s in enumerate(cr):
-            kit.text(c, s, W / 2, 925 + k * 34, kit.F("reg", 19, x.lang, s), DIM, ca, align="c")
+
+
+# ------------------------------------------------------------------ 11 CREDITS (no narration)
+CREDITS = [  # (role EN, role ZH, names EN, names ZH)
+    ("Concept & direction", "策划与监制", "Steven Li", "Steven Li"),
+    ("Model design, training & evaluation", "模型设计、训练与评测", "Claude Fable 5.2 (Anthropic) · Gemini (Google)", "Claude Fable 5.2（Anthropic）· Gemini（Google）"),
+    ("This film: script, graphics, narration, music", "本片脚本、画面、配音、音乐", "Claude Opus 5.5 (Anthropic)", "Claude Opus 5.5（Anthropic）"),
+    ("Voices", "旁白语音", "Microsoft Edge neural TTS (Christopher, Yunxi)", "Microsoft Edge 神经网络语音（Christopher、云希）"),
+    ("Footage", "素材", "War Thunder gameplay (Gaijin Entertainment) · KSP video by Kerbas (YouTube J6ZHrNRN6UQ)",
+     "War Thunder 游戏录像（Gaijin Entertainment）· Kerbas 的 KSP 视频（YouTube J6ZHrNRN6UQ）"),
+    ("Fonts", "字体", "Inter · JetBrains Mono · Noto Sans CJK SC (SIL OFL)", "Inter · JetBrains Mono · Noto Sans CJK SC（SIL OFL）"),
+]
+
+
+class Credits(Scene):
+    def __init__(self):
+        super().__init__("credits", [], pre=0.0, gap=0.0, tail=0.0, min_dur=9.0, xin=0.8, xstyle="fade")
+
+    def draw(self, x: Ctx):
+        c, t = x.c, x.t
+        c.clear(kit.col(BG))
+        kit.radial(c, W / 2, 300, 900, (18, 40, 52), 0.35)
+        out = kit.clamp((self.dur - t) / 1.4)
+        ha = kit.ramp(t, 0.3, 0.9) * out
+        head = x.L("Credits", "制作名单")
+        kit.text(c, head, W / 2, 190, kit.F("semi", 44, x.lang, head), INK, ha, align="c", tracking=0.08)
+        c.drawLine(W / 2 - 60, 222, W / 2 + 60, 222, kit.paint(CYAN, ha, stroke=2))
+        for k, (ren, rzh, nen, nzh) in enumerate(CREDITS):
+            a = kit.ramp(t, 0.7 + 0.25 * k, 1.3 + 0.25 * k) * out
+            yy = 315 + k * 108
+            role, names = x.L(ren, rzh), x.L(nen, nzh)
+            kit.text(c, role, W / 2, yy, kit.F("reg", 22, x.lang, role), MUTED, a, align="c")
+            kit.text(c, names, W / 2, yy + 42, kit.F("semi", 30, x.lang, names), CYAN if k in (1, 2) else INK, a, align="c")
+        note = x.L("The banned name is masked or blurred in every frame. Music and sound effects are synthesized for this film.",
+                   "违规玩家名在每一帧都已打码或模糊。音乐与音效为本片程序合成。")
+        kit.text(c, note, W / 2, 990, kit.F("reg", 19, x.lang, note), DIM, kit.ramp(t, 2.4, 3.0) * out, align="c")
 
 
 def build_scenes() -> list[Scene]:
-    return [Open(), Title(), Problem(), Idea(), Data(), Eval(), Replace(), Fuzzy(), Speed(), Limits(), Outro()]
+    return [Open(), Title(), Problem(), Idea(), Data(), Eval(), Replace(), Fuzzy(), Speed(), Limits(), Outro(), Credits()]

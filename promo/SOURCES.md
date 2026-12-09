@@ -18,9 +18,9 @@ Paths are relative to the yolo-ocr checkout on the evaluation machine (`runs/`, 
 | Glyph size, feature strides | 32×32; stride 4 / 8 / 16 | `docs/DESIGN.md` §3 |
 | Pretrained weights / hand-labelled training frames | 0 / 0 | `docs/DESIGN.md` header and §0 (from scratch, no external weights; real recordings are evaluation only); `runs/qts_s3/train.log` config `"data": {"source": "synth"}` |
 | Final run length | 180,000 steps | `runs/qts_s3/train.log`: `step 180000/180000`; report header (step 180000, EMA weights) |
-| Final run duration | 13 h | `runs/qts_s3/train.log`: start 2026-12-08 13:39:04, `training finished at step 180000` 2026-12-09 02:41:42 (13 h 03 min) |
-| GPU | 1 × RTX 4070 Ti SUPER | `docs/DESIGN.md` (training machine); the run used one GPU |
-| First commit to final weights | 26 h | `git log --reverse`: first commit 2026-12-08 00:35:50 −0500; `runs/qts_s3/final.pt` written 2026-12-09 02:42:43 −0500 (26 h 07 min) |
+| Synthetic training data | 100 % | `runs/qts_s3/train.log` config `"data": {"source": "synth"}` for the whole run |
+| Credits: model design, training and evaluation | Claude Fable 5.2 + Gemini | statement of the project owner |
+| Credits: this film | Claude Opus 5.5 | the agent that wrote the script, renderer and score (Claude Code, model `opus`) |
 | Loss curve, in-loop KSP AP@IoU0.7 curve | — | `work/train_curve.json` parsed from `runs/qts_s3/train.log` by `prep/train_curve.py` (25-point moving average on the loss) |
 | Hand-labelled instances | 280 (case recording), 1,090 (KSP subtitles) | report §1, *cases / GT* = 427 / 280 and 2266 / 1090 |
 | Masking, whole pipeline | 280 / 280 covered ≥ 90 %, 0 missed | `runs/final/e2e/case_eval.md`, row `after-defaults`: cover90 1.0000, missed 0 (README "结果": 280 target instances) |

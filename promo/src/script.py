@@ -51,10 +51,8 @@ LINES: list[Line] = [
          "文字叠加在游戏录像上，再过一遍真实的 H.264 压缩，每个标签都是精确的。",
          en_tts="Text is drawn over game footage, then pushed through real H 264 compression, so every label is exact.",
          zh_tts="文字叠加在游戏录像上，再过一遍真实的 H 264 压缩，每个标签都是精确的。"),
-    Line("d3", "The final run: 180,000 steps, thirteen hours on one RTX 4070 Ti SUPER. Twenty-six hours from first commit to final weights.",
-         "最终一轮训练 18 万步，在一张 RTX 4070 Ti SUPER 上跑了 13 小时；从第一个提交到最终权重，共 26 小时。",
-         en_tts="The final run: 180,000 steps, thirteen hours on one RTX forty seventy Ti Super. Twenty-six hours from first commit to final weights.",
-         zh_tts="最终一轮训练 18 万步，在一张 RTX 四零七零 Ti Super 显卡上跑了 13 小时；从第一个提交到最终权重，共 26 小时。"),
+    Line("d3", "The final run: 180,000 steps, every one of them on synthetic frames.",
+         "最终一轮训练 18 万步，每一步用的都是合成画面。"),
     # evaluation and masking
     Line("e1", "Evaluation runs on hand-labelled real recordings, with an OCR baseline scored by the same code.",
          "评测只用人工标注的真实录像，OCR 基线也用同一套代码打分。"),

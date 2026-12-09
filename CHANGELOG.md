@@ -5,6 +5,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Added
+- Credits for the model work (Claude Fable 5.2 + Gemini) and the promo films (Claude Opus 5.5): READMEs, the films' end card, upload texts.
+
+### Changed
+- READMEs, design spec, promo films and upload texts no longer name the training GPU or the training time; the final-run scene shows steps, parameters, pretrained weights (0) and synthetic share (100 %).
+- READMEs and résumé lines document `qts.spot` as a generic entry point; `deploy/mac/install.sh` installs to `~/qts` by default.
+
+## [0.1.0] - 2026-12-09
+
+### Added
 - MIT license for code and weights (`LICENSE`, `pyproject.toml`).
 - Core ML runtime for a fixed query list (`qts.coreml_runtime`): `MultiQueryGraph` runs the frame encoder once and every query head on the Neural Engine; graphs cached by checkpoint, query list and size.
 - `python -m qts.spot`: windows of a video in, final per-frame polygons out (schema `qts.spot/1`), Core ML or PyTorch backend with automatic fallback.

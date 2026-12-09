@@ -1,7 +1,7 @@
 # QTS — Query-conditioned Text Spotting（设计规格）
 
 单一端到端模型：输入视频帧 + 查询字符串，输出该字符串每次出现的旋转框、置信度和跨帧 track id。从头训练（不加载任何外部权重），合成数据为主，真实游戏录像只做评测。
-训练机：n8（RTX 4070 Ti SUPER 16GB，28 核）。最终推理机：Mac mini（MPS / CoreML）。
+训练机：n8（单张 16 GB 显存 GPU）。最终推理机：Mac mini（MPS / CoreML）。
 
 模块之间只通过 `src/qts/types.py` 里的类型交换数据；改接口必须同时改这份文档。
 

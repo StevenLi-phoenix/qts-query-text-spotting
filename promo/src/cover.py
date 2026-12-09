@@ -65,8 +65,8 @@ def main():
             f = kit.font("display", 84, "zh")
         kit.text(c, l1, 106, 590, f, INK, 1, shadow=14)
         kit.text(c, l2, 106, 690, f, CYAN, 1, shadow=14)
-        chips = ([("14 ms / frame", "Apple Neural Engine"), ("AP@0.7  0.999", "OCR baseline 0.114"), ("from scratch", "26 h, one GPU")]
-                 if lang == "en" else [("14 毫秒 / 帧", "苹果神经引擎"), ("AP@0.7  0.999", "OCR 基线 0.114"), ("从零训练", "26 小时，单卡")])
+        chips = ([("14 ms / frame", "Apple Neural Engine"), ("AP@0.7  0.999", "OCR baseline 0.114"), ("from scratch", "no pretrained weights")]
+                 if lang == "en" else [("14 毫秒 / 帧", "苹果神经引擎"), ("AP@0.7  0.999", "OCR 基线 0.114"), ("从零训练", "不用预训练权重")])
         x = 106
         for big, small in chips:
             fb = kit.F("title", 40, lang, big); fs = kit.F("body", 24, lang, small)
