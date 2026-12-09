@@ -16,6 +16,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 - Streaming video inference (`qts.video`), tracking with gap filling and smoothing (`qts.track`), polygon masking and homography text replacement (`qts.apply`).
 - Single-graph CoreML export (`qts.model.export`) and Mac benchmark kit (`tools/bench_mac/`).
 - `qts.video --input-size auto|native|WxH`: sources larger than the network input (default 1280x720) are shrunk before inference, quads are written in source pixels, resize is timed separately; tracker margin scales with frame height.
+- `qts.apply export` (final polygons without rendering), whole-pipeline evaluator `tools/e2e_eval.py`, demo script `tools/e2e_demo.sh`, cross-query arbitration in the tracker.
+- Single-graph Core ML export, Mac numerics/latency check and box comparison (`tools/bench_mac/export_single.py`, `bench_single_mac.py`, `compare_single.py`).
+- Scorer: coverage with detections grown by a margin (`--margin-px`, `--extra-margins`), per-query box quality (`qts.eval.by_query`), variant hit rate (`qts.eval.fuzzy`).
+- `README.md` with usage, semantics, results of the final weights and known limits.
+- Synth config overrides from the training config (`data.generator_cfg`), more rotated captions in the last training phase.
 - Offline-only inference options: multi-scale (`--scales`) and chunk verification (`--verify chunks`).
 - Mixed training views (`data.views`): 640x640 crops plus whole-frame 736x1280 views with their own batch size, probability and augmentation.
 - Synthetic captions: very large, very long and rotated lines as video-author overlays (`src/qts/synth/captions.py`), frame-level distribution tool (`tools/synth/dist.py`).
@@ -33,6 +38,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 - Match loss uses symmetric focal weights (`focal_alpha` 0.5, was 0.25): real matches no longer sit below the 0.5 threshold.
 - Decode scores components by their core cells by default (was the mean over all cells above `bin_thr`).
 - Chain threshold is bounded to [0.002, 0.5]; both scales are logged.
+- Pipeline defaults retuned to the final weights: track start score 0.4 (replace 0.6), margin 1.5 px at 720p + 5 % of the text height.
+- `tools/final_eval.py`: hard line judged on hand-labelled queries only, coverage with the deployment margin, fuzzy convention by default.
 
 ### Fixed
 - Wrapped pieces of a query count as positive spans (cross-line match).
@@ -42,4 +49,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 - CoreML export graph divides by a floored embedding norm (0/0 NaN in fp16 on an all-zero cell).
 - `qts.video`: frames without a timestamp get an extrapolated one instead of NaN.
 - A changed configuration on `--resume` is logged as a diff and the previous `config.yaml` is kept.
+- `qts.apply` scales `margin_px` by the video height (a 1080p source got two thirds of the intended margin); `build_traces` no longer quadratic in the frame count.
+- `data/eval/ksp_subs`: the spans of "Bill" inside "Bill's Mun Rocket" (cut out by an even split, apostrophe included) are ignore spans.
 - `tools/final_eval.py`: cache keys cover amp/device/checkpoint content, baselines carry metadata, OCR never starts behind the skip switch, cuDNN benchmark off for timing.
