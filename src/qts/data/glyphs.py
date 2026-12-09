@@ -103,6 +103,8 @@ class GlyphRenderer:
         self._tail: list[_Face] | None = None
         self._cache: dict[str, np.ndarray] = {}
         self._warned: set[str] = set()
+        self._found: dict[str, tuple[np.ndarray | None, str]] = {}
+        self._covered: dict[str, bool] = {}
         self.stats = {"rendered": 0, "fallback_tail": 0, "fallback_pattern": 0, "blank": 0}
 
     # ------------------------------------------------------------------ fonts
@@ -186,29 +188,65 @@ class GlyphRenderer:
         out.paste(crop, ((GLYPH_SIZE - size[0]) // 2, (GLYPH_SIZE - size[1]) // 2))
         return np.asarray(out, dtype=np.uint8)
 
-    def _render(self, ch: str) -> np.ndarray:
+    def _lookup(self, ch: str) -> tuple[np.ndarray | None, str]:
+        """(bitmap, source) of the first font that draws ``ch``; ``(None, "none")`` when no font does.
+
+        ``source`` is ``blank`` (no ink by design), ``primary`` or ``tail``. Cached: this is the single
+        place that decides whether a character is renderable (``covers``, ``render`` and the synthetic
+        data generator all go through it).
+        """
+        hit = self._found.get(ch)
+        if hit is not None:
+            return hit
+        res: tuple[np.ndarray | None, str] = (None, "none")
         if not has_ink(ch):
-            self.stats["blank"] += 1
-            return np.zeros((GLYPH_SIZE, GLYPH_SIZE), np.uint8)
-        code = ord(ch)
-        for face in self._primary():
-            if code in face.cmap:
-                img = self._draw(face, ch)
-                if img.any():
-                    self.stats["rendered"] += 1
-                    return img
-        for face in self._tail_faces():
-            if code in face.cmap:
-                img = self._draw(face, ch)
-                if img.any():
-                    self.stats["fallback_tail"] += 1
-                    log.debug("glyph U+%04X from tail font %s", code, os.path.basename(face.path))
-                    return img
+            res = (np.zeros((GLYPH_SIZE, GLYPH_SIZE), np.uint8), "blank")
+        else:
+            code = ord(ch)
+            for source, faces in (("primary", self._primary), ("tail", self._tail_faces)):
+                for face in faces():
+                    if code in face.cmap:
+                        img = self._draw(face, ch)
+                        if img.any():
+                            if source == "tail":
+                                log.debug("glyph U+%04X from tail font %s", code, os.path.basename(face.path))
+                            res = (img, source)
+                            break
+                if res[0] is not None:
+                    break
+        self._found[ch] = res
+        return res
+
+    def covers(self, ch: str) -> bool:
+        """True when ``render(ch)`` is a real glyph (or blank for spaces), False for the bit-pattern fallback."""
+        v = self._covered.get(ch)  # hot path of the synthetic generator: one dict hit per character
+        if v is None:
+            v = self._covered[ch] = self._lookup(ch)[0] is not None
+        return v
+
+    def uncovered(self, text: str) -> list[str]:
+        """Characters of ``text`` that only have the bit-pattern fallback (in order, with repeats)."""
+        return [c for c in text if not self.covers(c)]
+
+    def _render(self, ch: str) -> np.ndarray:
+        img, source = self._lookup(ch)
+        if img is not None:
+            self.stats[{"blank": "blank", "primary": "rendered", "tail": "fallback_tail"}[source]] += 1
+            return img.copy()
         self.stats["fallback_pattern"] += 1
         if ch not in self._warned:
             self._warned.add(ch)
-            log.warning("no font covers U+%04X %r: using the bit-pattern fallback glyph", code, ch)
+            log.warning(
+                "no font covers U+%04X %r: using the bit-pattern fallback glyph (%d distinct uncovered characters so far)",
+                ord(ch), ch, len(self._warned),
+            )
         return self._pattern(ch)
+
+    def summary(self) -> dict[str, int]:
+        """Counters of this renderer plus the number of distinct uncovered characters (also logged)."""
+        out = {**self.stats, "fallback_chars": len(self._warned)}
+        log.info("glyph renderer summary: %s", out)
+        return out
 
     def render(self, ch: str) -> np.ndarray:
         """One character (a single code point) -> (32, 32) uint8, cached."""
@@ -227,3 +265,24 @@ class GlyphRenderer:
         if not imgs:
             return np.zeros((0, GLYPH_SIZE, GLYPH_SIZE), np.uint8)
         return np.stack(imgs)
+
+
+_DEFAULT: GlyphRenderer | None = None
+
+
+def default_renderer() -> GlyphRenderer:
+    """Process-wide renderer on the canonical stack (what training and inference use).
+
+    The synthetic generator asks it which characters the query side can draw, so the check can
+    never drift from the stack the queries are rendered with.
+    """
+    global _DEFAULT
+    if _DEFAULT is None:
+        _DEFAULT = GlyphRenderer()
+    return _DEFAULT
+
+
+def can_render(text: str) -> bool:
+    """True when every character of ``text`` has a real glyph on the canonical stack (cached per character)."""
+    r = default_renderer()
+    return all(map(r.covers, text))

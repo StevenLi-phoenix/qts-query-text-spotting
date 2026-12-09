@@ -9,6 +9,11 @@ index (``cache_dir/corpus_idx``) so every DataLoader worker samples lines unifor
 loading the files into memory. ``data/corpus/ui_strings_*.txt`` files are picked up
 automatically whenever they exist.
 
+Every string handed out here only contains characters the query-side glyph stack can draw
+(``qts.data.glyphs.can_render``, the same function the model's queries are rendered with): a
+corpus line that has one that cannot is resampled, so frames never show a real glyph whose query
+glyph would be the bit-pattern fallback. Counts are logged at low frequency (``TextSource.filter_stats``).
+
 Corpus lines are untrusted data: they are only sampled, cleaned and rendered, never executed or
 logged.
 """
@@ -21,11 +26,13 @@ import mmap
 import os
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
+from qts.data.glyphs import can_render, default_renderer
 from qts.synth.config import SynthConfig
 
 log = logging.getLogger(__name__)
@@ -72,6 +79,7 @@ _UNITS = ["km", "m", "km/h", "米", "公里", "%", "kg", "s", "秒", "分", "HP"
 _HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _KANA = re.compile(r"[\u3040-\u30ff]")
 _CYR = re.compile(r"[\u0400-\u04ff]")
+_LOG_EVERY = 50_000  # corpus strings between two filter summaries (per process)
 _CTRL = re.compile(r"[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufe00-\ufe0f]")
 
 
@@ -212,11 +220,20 @@ class TextSource:
                 self.files.setdefault(f"ui_{lang}", []).append(LineFile(p, idx_dir))
                 self.files.setdefault("ui", []).append(LineFile(p, idx_dir))
         self.hanzi, self.hanzi_p = self._load_freq(root / "hanzi_freq.tsv")
+        n_hanzi = len(self.hanzi)
+        keep = [i for i, c in enumerate(self.hanzi) if can_render(c)]
+        if len(keep) < n_hanzi:  # characters the query-side glyph stack cannot draw
+            w = self.hanzi_p[keep]
+            self.hanzi, self.hanzi_p = [self.hanzi[i] for i in keep], w / w.sum()
+        # corpus strings checked / rejected for unrenderable characters (per process, logged every _LOG_EVERY checks)
+        self.filter_stats = {"checked": 0, "rejected": 0}
+        self.rejected_chars: Counter[str] = Counter()
         log.info(
-            "text source: corpus categories=%s ui=%s hanzi=%d",
+            "text source: corpus categories=%s ui=%s hanzi=%d (%d unrenderable dropped)",
             sorted(self.files),
             sorted(k for k in self.files if k.startswith("ui_")),
             len(self.hanzi),
+            n_hanzi - len(self.hanzi),
         )
 
     @staticmethod
@@ -242,6 +259,22 @@ class TextSource:
         return chars, w / w.sum()
 
     # ---------------------------------------------------------------- primitives
+    def _renderable(self, s: str) -> bool:
+        """Whether the query-side glyph stack can draw every character of ``s`` (counted, summarised rarely)."""
+        st = self.filter_stats
+        st["checked"] += 1
+        ok = can_render(s)
+        if not ok:
+            st["rejected"] += 1
+            self.rejected_chars.update(default_renderer().uncovered(s))
+        if st["checked"] % _LOG_EVERY == 0:
+            log.info(
+                "text filter: %d of %d corpus strings rejected for unrenderable characters (%.3f%%); distinct chars %d, top %s",
+                st["rejected"], st["checked"], 100.0 * st["rejected"] / st["checked"], len(self.rejected_chars),
+                [f"U+{ord(c):04X}x{n}" for c, n in self.rejected_chars.most_common(5)],
+            )
+        return ok
+
     def _corpus(self, rng: np.random.Generator, cat: str, max_len: int, min_len: int = 1) -> str | None:
         fs = self.files.get(cat)
         if not fs:
@@ -252,10 +285,12 @@ class TextSource:
             if cat.startswith("ui"):
                 s = self._fill_placeholders(s, rng)
             if min_len <= len(s) <= max_len:
-                return s
+                if self._renderable(s):
+                    return s
+                continue  # resample the whole string rather than delete the character
             if len(s) > max_len >= 4:
                 piece = _window_words(s, max_len, rng)
-                if len(piece) >= min_len:
+                if len(piece) >= min_len and self._renderable(piece):
                     return piece
         return None
 
@@ -422,7 +457,10 @@ class TextSource:
         if rng.random() < 0.08:
             d = _NAME_DECOR[int(rng.integers(len(_NAME_DECOR)))]
             name = d + name if rng.random() < 0.5 else name + d
-        return clean_text(name)[:24]
+        name = clean_text(name)[:24]
+        if not self._renderable(name):  # cannot happen with filtered parts; keeps the guarantee local
+            name = self._latin_handle(rng)
+        return name
 
     def _latin_handle(self, rng: np.random.Generator) -> str:
         w1 = self.word(rng, "en")

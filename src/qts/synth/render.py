@@ -14,17 +14,23 @@ outline (the outline is part of the visible text). Shadows and glows are not inc
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
 import cv2
 import numpy as np
 
+from qts.data.glyphs import default_renderer
 from qts.synth.fonts import FontBank, FontEntry, font_for
 
 log = logging.getLogger(__name__)
 
 RGB = tuple[int, int, int]
+
+# Characters dropped because the query-side glyph stack cannot draw them (last-resort net in
+# ``resolve_fonts``; the text sources already resample such strings, so this should stay empty).
+UNRENDERABLE_DROPPED: Counter[str] = Counter()
 
 
 # --------------------------------------------------------------------------------------------
@@ -335,15 +341,25 @@ def resolve_fonts(
 ) -> tuple[str, list[FontEntry | None]]:
     """Pick a font for every character; drop characters no available font can draw.
 
+    Characters the query-side ``GlyphRenderer`` has no real glyph for are dropped as well (they would
+    be drawn as real glyphs here but queried as bit patterns); every distinct such character is
+    warned about once per process and counted in ``UNRENDERABLE_DROPPED``.
+
     Returns the (possibly shortened) text and the per-character font list (None for spaces).
     """
     out_chars: list[str] = []
     fonts: list[FontEntry | None] = []
     chain = [primary] + [f for f in prefer if f is not primary]
+    renderer = default_renderer()
     for ch in text:
         if ch.isspace():
             out_chars.append(" ")
             fonts.append(None)
+            continue
+        if not renderer.covers(ch):
+            if ch not in UNRENDERABLE_DROPPED:
+                log.warning("synth text contained U+%04X %r, which the query glyph stack cannot render: dropped", ord(ch), ch)
+            UNRENDERABLE_DROPPED[ch] += 1
             continue
         fe = None
         for f in chain:

@@ -49,6 +49,21 @@ def test_uncovered_character_gets_logged_deterministic_fallback(renderer: GlyphR
 
 
 @pytest.mark.unit
+def test_covers_matches_render_and_fallback_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    r = GlyphRenderer()
+    bad = "\U0001d206"  # in no font of the stack
+    assert r.covers("a") and r.covers("国") and r.covers(" ") and not r.covers(bad)
+    assert r.uncovered("a" + bad + "b" + bad) == [bad, bad]
+    with caplog.at_level(logging.WARNING, logger="qts.data.glyphs"):
+        for _ in range(3):
+            r._cache.clear()  # force the uncached path again
+            r.render(bad)
+    assert len([m for m in caplog.records if "no font covers" in m.message]) == 1  # once per character
+    summ = r.summary()
+    assert summ["fallback_chars"] == 1 and summ["fallback_pattern"] == 3
+
+
+@pytest.mark.unit
 def test_non_cjk_scripts_have_glyphs(renderer: GlyphRenderer) -> None:
     for ch in "Жñก😀→♥한の":
         assert renderer.render(ch).max() > 0, ch

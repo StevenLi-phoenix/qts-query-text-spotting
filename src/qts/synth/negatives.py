@@ -11,7 +11,8 @@ paragraphs) — callers holding a :class:`~qts.types.FrameLabel` should prefer
 ``qts.synth.queries.verified_negatives`` which checks the full matching semantics.
 
 Confusable characters come from ``data/corpus/confusables_*.txt`` (shape-similar CJK groups and
-Latin/digit/kana lookalikes). Pairs whose glyphs are visually identical in the canonical font
+Latin/digit/kana lookalikes). Lookalikes the query-side glyph stack cannot draw
+(``qts.data.glyphs.can_render``) are skipped. Pairs whose glyphs are visually identical in the canonical font
 (cross-script homoglyphs such as Latin A / Cyrillic А, fullwidth forms) are dropped: such a
 "negative" would be indistinguishable from the positive for any model, so it would only add label
 noise.
@@ -27,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
+from qts.data.glyphs import can_render
 from qts.synth.config import SynthConfig
 
 log = logging.getLogger(__name__)
@@ -218,7 +220,8 @@ class Confusables:
         return ok
 
     def neighbors(self, ch: str) -> list[str]:
-        return [c for c in self.map.get(ch, []) if self.distinct(ch, c)]
+        """Distinct lookalikes of ``ch`` that the query-side glyph stack can draw (else the query shows a bit pattern)."""
+        return [c for c in self.map.get(ch, []) if can_render(c) and self.distinct(ch, c)]
 
 
 _CONF: dict[str, Confusables] = {}
@@ -380,6 +383,8 @@ def make_near_negatives(
             continue
         if kind != "other_image" and kind != "random" and cand in text:
             continue
+        if not can_render("".join(set(cand) - set(text))):
+            continue  # a character introduced by the edit that the query glyph stack cannot draw
         if reject(cand):
             continue
         seen.add(cand)
