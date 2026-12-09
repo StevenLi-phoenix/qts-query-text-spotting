@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import difflib
 import json
 import logging
 import math
@@ -59,6 +60,7 @@ class TrainConfig:
     log_every: int = 50
     ckpt_every: int = 2000
     keep_ckpts: int = 3
+    keep_eval_ckpts: bool = False  # also keep eval_<step>.pt of every in-loop evaluation (never pruned)
     eval_every: int = 5000
     eval_sets: list[str] = field(default_factory=list)  # eval-set directories
     eval_limit: int | None = 200  # images per eval set (None = all)
@@ -218,15 +220,18 @@ def _numeric_leaves(d: Any, prefix: str = "", depth: int = 0) -> dict[str, float
     return out
 
 
-def external_eval(root: Path, pred: Path, out_json: Path, partial: bool) -> dict[str, float] | None:
-    """Score with ``qts.eval`` when that module is available; any failure is logged and skipped."""
+def external_eval(root: Path, pred: Path, out_json: Path, limit: int | None) -> dict[str, float] | None:
+    """Score with ``qts.eval`` when that module is available; any failure is logged and skipped.
+
+    ``limit``: the predictions cover only the first ``limit`` items of the index (``run_evalset(..., limit)``);
+    the scorer is cut to the same items, so that no item without predictions is counted as missed."""
     try:
         from qts.eval.metrics import ScoreConfig, score  # written by another module owner; may not exist yet
     except Exception as exc:  # noqa: BLE001
         log.info("qts.eval not available (%s): external scoring skipped", exc)
         return None
     try:
-        rep = score(root, pred, ScoreConfig(only_predicted_queries=True) if partial else None)
+        rep = score(root, pred, ScoreConfig(limit=limit) if limit is not None else None)
         out_json.write_text(json.dumps(rep, ensure_ascii=False, indent=1, default=str) + "\n", encoding="utf-8")
         try:
             from qts.eval.report import format_report
@@ -261,7 +266,7 @@ def run_eval(model: QTSModel, cfg: Config, step: int, out_dir: Path, writer: Any
         try:
             t0 = time.perf_counter()
             speed = run_evalset(predictor, root, pred_path, cfg.train.eval_limit)
-            quick = quick_eval(root, pred_path, score_thr=cfg.train.eval_score_thr)
+            quick = quick_eval(root, pred_path, score_thr=cfg.train.eval_score_thr, limit=cfg.train.eval_limit)
             log.info(
                 "eval %s @ step %d (%.1f s): F1 %.3f (P %.3f R %.3f, tp %d fp %d fn %d) corner err %.3f h "
                 "near-miss fired %d/%d, negatives fired %d/%d, %.1f ms/frame",
@@ -273,7 +278,7 @@ def run_eval(model: QTSModel, cfg: Config, step: int, out_dir: Path, writer: Any
                 results[f"{name}/{k}"] = v
                 if writer is not None and math.isfinite(v):
                     writer.add_scalar(f"eval_{name}/{k}", v, step)
-            ext = external_eval(root, pred_path, pred_path.with_suffix(".report.json"), cfg.train.eval_limit is not None)
+            ext = external_eval(root, pred_path, pred_path.with_suffix(".report.json"), cfg.train.eval_limit)
             for k, v in (ext or {}).items():
                 if writer is not None:
                     writer.add_scalar(f"qtseval_{name}/{k}", v, step)
@@ -358,7 +363,16 @@ def train(
             log.warning("glyph font stack changed since the checkpoint was written (%s -> %s)", ckpt.get("glyph_fingerprint"), fingerprint)
         log.info("resumed from %s at step %d", resume, step)
 
-    (out_dir / "config.yaml").write_text(yaml.safe_dump(config_dict(cfg), sort_keys=False, allow_unicode=True), encoding="utf-8")
+    cfg_text = yaml.safe_dump(config_dict(cfg), sort_keys=False, allow_unicode=True)
+    cfg_path = out_dir / "config.yaml"
+    if cfg_path.exists():
+        old_text = cfg_path.read_text(encoding="utf-8")
+        if old_text != cfg_text:  # a resumed run with a changed configuration: say what changed, keep the old file
+            diff = [ln for ln in difflib.unified_diff(old_text.splitlines(), cfg_text.splitlines(), "previous", "now", lineterm="", n=0)]
+            kept = out_dir / f"config.before_step{step:07d}.yaml"
+            kept.write_text(old_text, encoding="utf-8")
+            log.warning("configuration differs from the one in %s (previous kept as %s):\n%s", cfg_path, kept.name, "\n".join(diff))
+    cfg_path.write_text(cfg_text, encoding="utf-8")
     log.info("config: %s", json.dumps(config_dict(cfg), ensure_ascii=False, default=str))
     try:
         from torch.utils.tensorboard import SummaryWriter
@@ -532,6 +546,8 @@ def train(
                     p.unlink()
         if tc.eval_sets and (step % tc.eval_every == 0 or step == tc.steps):
             res = run_eval(ema.ema, cfg, step, out_dir, writer)
+            if tc.keep_eval_ckpts:
+                checkpoint(f"eval_{step:07d}.pt")
             f1s = [v for k, v in res.items() if k.endswith("/f1")]
             if f1s and sum(f1s) / len(f1s) > best:
                 best = sum(f1s) / len(f1s)

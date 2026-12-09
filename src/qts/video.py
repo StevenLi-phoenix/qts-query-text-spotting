@@ -204,8 +204,18 @@ def iter_frames(
         t_acc = 0.0
         cut_acc = 0.0
         t0 = time.perf_counter()
+        fps = float(s.average_rate or s.guessed_rate or 0) or 30.0
+        last_pts: float | None = None
+        n_no_pts = 0
         for fr in c.decode(s):
-            pts = float(fr.pts * s.time_base) if fr.pts is not None else float("nan")
+            if fr.pts is not None:
+                pts = float(fr.pts * s.time_base)
+            else:  # no timestamp in the stream: continue from the previous frame at the nominal frame rate
+                pts = (last_pts + 1.0 / fps) if last_pts is not None else float(start)
+                n_no_pts += 1
+                if n_no_pts == 1:
+                    log.warning("%s: frame without a timestamp, extrapolating at %.3f fps", path, fps)
+            last_pts = pts
             if pts < start - 1e-6:
                 continue
             if end is not None and pts >= end - 1e-6:

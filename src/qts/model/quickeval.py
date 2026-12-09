@@ -75,8 +75,13 @@ def match_query(dets: list[Detection], qt: QueryTarget, iou_thr: float) -> dict[
     return {"tp": tp, "fp": len(kept) - tp, "fn": len(qt.spans) - tp, "corner_err": errs, "iou": ious}
 
 
-def quick_eval(root: Path, pred_path: Path, iou_thr: float = 0.5, score_thr: float = 0.5) -> dict[str, float]:
-    """Score a prediction JSONL against an eval-set directory at one score threshold."""
+def quick_eval(
+    root: Path, pred_path: Path, iou_thr: float = 0.5, score_thr: float = 0.5, limit: int | None = None
+) -> dict[str, float]:
+    """Score a prediction JSONL against an eval-set directory at one score threshold.
+
+    ``limit``: only the first ``limit`` items of the index are scored (the predictions were made with the same
+    limit); without it every item of the index counts, and items without a prediction line count as missed."""
     preds: dict[tuple[str, str], list[Detection]] = {}
     ms: dict[str, float] = {}
     with Path(pred_path).open(encoding="utf-8") as f:
@@ -91,7 +96,9 @@ def quick_eval(root: Path, pred_path: Path, iou_thr: float = 0.5, score_thr: flo
     ious: list[float] = []
     near_total = near_fired = neg_total = neg_fired = pos_total = pos_fired = 0
     missing = 0
-    for item in read_index(Path(root)):
+    for n_item, item in enumerate(read_index(Path(root))):
+        if limit is not None and n_item >= limit:
+            break
         for qt in item.queries:
             key = (item.image, qt.text)
             if key not in preds:

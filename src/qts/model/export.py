@@ -85,7 +85,8 @@ class SingleQueryGraph(nn.Module):
         f4, f8, _ = m.backbone((image * (1.0 / 255.0) - 0.45) * 4.0)
         p = m.embed(f4)
         p = p / p.abs().amax(1, keepdim=True).clamp_min(1e-4)  # largest component 1: the squares are safe in fp16
-        p_hat = p / torch.sqrt((p * p).sum(1, keepdim=True))
+        # same floor as QTSModel.encode_image: a cell whose embedding is exactly zero would give 0 / 0 = NaN
+        p_hat = p / torch.sqrt((p * p).sum(1, keepdim=True)).clamp_min(1e-4)
         slim8 = m.slim8(F.pixel_unshuffle(m.slim4(f4), 2))
         ctx8 = m.ctx8(f8)
         # ---- alignment: 1x1 convolutions with the query as weights, softmax over (characters + null)

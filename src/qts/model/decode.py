@@ -31,6 +31,11 @@ GEO_UNIT = 4.0
 class DecodeConfig:
     bin_thr: float = 0.3  # match probability that joins a component
     min_score: float = 0.3  # mean probability a component needs to be reported
+    # how a component is scored: "mean" = mean probability of all its cells (cells just above ``bin_thr`` at the
+    # rim pull it down, the more the thinner the component); "core" = mean of the best ``score_core`` share of
+    # its cells (the kernel the match map is trained on is the middle half of the line)
+    score_mode: str = "mean"
+    score_core: float = 0.5
     min_cells: int = 1
     max_components: int = 64  # only the largest components are decoded (bounds the cost on noisy maps)
     near_frac: float = 0.25  # share of a component's cells (the closest ones) that vote for a corner
@@ -77,7 +82,13 @@ def decode_query(prob: np.ndarray, geo: np.ndarray, cfg: DecodeConfig | None = N
         ys, xs = np.nonzero(labels[y0 : y0 + bh, x0 : x0 + bw] == comp)
         ys, xs = ys + y0, xs + x0
         p = prob[ys, xs].astype(np.float64)
-        score = float(p.mean())
+        if cfg.score_mode == "core":
+            n_core = max(1, int(np.ceil(cfg.score_core * len(p))))
+            score = float(np.partition(p, len(p) - n_core)[len(p) - n_core :].mean())
+        elif cfg.score_mode == "mean":
+            score = float(p.mean())
+        else:
+            raise ValueError(f"unknown score_mode {cfg.score_mode!r}")
         if score < cfg.min_score:
             continue
         centres = np.stack([xs + 0.5, ys + 0.5], 1) * STRIDE  # (M, 2) pixels
