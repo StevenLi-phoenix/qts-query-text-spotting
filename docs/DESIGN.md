@@ -88,7 +88,7 @@ P = proj(F4)（逐像素字形嵌入）
 - 跟踪：IDF1。
 - 速度：ms/帧。
 
-最终权重的结果见 `README.md` 的「结果」一节和 `runs/final/qts_final_180k/report.md`（`tools/final_eval.py`）；硬线只在人工标注的查询上判，「盖住 ≥90%」按带打码边距的框判。
+最终权重的结果见 `README.zh-CN.md` 的「结果」一节和 `runs/final/qts_final_180k/report.md`（`tools/final_eval.py`）；硬线只在人工标注的查询上判，「盖住 ≥90%」按带打码边距的框判。
 
 数据：
 1. `data/eval/case_p2/`——案例视频的人工核对帧（与旧检测器无关地采样 + 难例窗口 3:26–3:30、4:35 加密），标注带 `certainty`，不确定的进 ignore。
