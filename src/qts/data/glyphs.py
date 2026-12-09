@@ -47,6 +47,22 @@ DEFAULT_FONT_STACK: tuple[tuple[str, int], ...] = (
 # Long-tail scripts: every other "NotoSans<Script>-Regular.ttf", sorted by name, consulted lazily.
 DEFAULT_TAIL_GLOB = "/usr/share/fonts/truetype/noto/NotoSans*-Regular.ttf"
 
+# Hosts without the Debian/Ubuntu font packages (the Mac that runs inference) keep a byte-identical copy of the
+# files of the stack under one directory and point this variable at it: paths under SYSTEM_FONT_ROOT are looked up
+# below it instead (same relative layout, e.g. $QTS_FONT_ROOT/opentype/noto/NotoSansCJK-Regular.ttc). The fingerprint
+# hashes file names, sizes and content, not directories, so a faithful copy matches the checkpoint.
+SYSTEM_FONT_ROOT = "/usr/share/fonts"
+FONT_ROOT_ENV = "QTS_FONT_ROOT"
+
+
+def font_root_path(path: str) -> str:
+    """``path`` moved below ``$QTS_FONT_ROOT`` when it lies under ``/usr/share/fonts`` and the variable is set."""
+    root = os.environ.get(FONT_ROOT_ENV)
+    prefix = SYSTEM_FONT_ROOT + "/"
+    if not root or not path.startswith(prefix):
+        return path
+    return os.path.join(root, path[len(prefix) :])
+
 
 @dataclass
 class _Face:
@@ -97,8 +113,8 @@ class GlyphRenderer:
         font_stack: Sequence[tuple[str, int]] = DEFAULT_FONT_STACK,
         tail_glob: str | None = DEFAULT_TAIL_GLOB,
     ) -> None:
-        self._stack_spec = tuple((str(p), int(i)) for p, i in font_stack)
-        self._tail_glob = tail_glob
+        self._stack_spec = tuple((font_root_path(str(p)), int(i)) for p, i in font_stack)
+        self._tail_glob = font_root_path(tail_glob) if tail_glob else tail_glob
         self._faces: list[_Face] | None = None
         self._tail: list[_Face] | None = None
         self._cache: dict[str, np.ndarray] = {}

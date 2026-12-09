@@ -77,3 +77,32 @@ def test_long_query_is_truncated_with_warning(caplog: pytest.LogCaptureFixture) 
     assert len(out) == MAX_QUERY_LEN == 64
     assert any("truncated" in r.message for r in caplog.records)
     assert clip_query("short") == "short"
+
+
+@pytest.mark.unit
+def test_font_root_env_moves_system_paths_and_keeps_the_fingerprint(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    import os
+    import shutil
+
+    from qts.data.glyphs import DEFAULT_FONT_STACK, font_root_path
+
+    monkeypatch.delenv("QTS_FONT_ROOT", raising=False)
+    assert font_root_path("/usr/share/fonts/a/b.ttf") == "/usr/share/fonts/a/b.ttf"
+    monkeypatch.setenv("QTS_FONT_ROOT", str(tmp_path))
+    assert font_root_path("/usr/share/fonts/a/b.ttf") == str(tmp_path / "a" / "b.ttf")
+    assert font_root_path("/opt/fonts/x.ttf") == "/opt/fonts/x.ttf"  # only the system tree moves
+    # a byte-identical copy of the stack under another root keeps the fingerprint (hash of names, sizes, content)
+    src_root = os.environ.get("QTS_FONT_ROOT_UNDER_TEST", "/usr/share/fonts")
+    first = DEFAULT_FONT_STACK[0][0].replace("/usr/share/fonts", src_root, 1)
+    if not os.path.exists(first):
+        pytest.skip("glyph fonts not installed here")
+    monkeypatch.setenv("QTS_FONT_ROOT", src_root)
+    want = GlyphRenderer().fingerprint()
+    for path, _ in DEFAULT_FONT_STACK:
+        src = path.replace("/usr/share/fonts", src_root, 1)
+        if os.path.exists(src):
+            dst = tmp_path / os.path.relpath(path, "/usr/share/fonts")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    monkeypatch.setenv("QTS_FONT_ROOT", str(tmp_path))
+    assert GlyphRenderer().fingerprint() == want

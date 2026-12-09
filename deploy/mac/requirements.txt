@@ -1,0 +1,15 @@
+# QTS inference runtime on a Mac (Apple Silicon, macOS 14+): Core ML on the Neural Engine, PyTorch (MPS/CPU) as fallback.
+# Pinned to what deploy/mac/install.sh was verified with.
+# - torch 2.7.0: coremltools 9.0 converts TorchScript traces of torch <= 2.7 (2.15, the training version, fails).
+# - numpy 2.2.6: numpy >= 2.5 turns the size-1-array-to-scalar conversion coremltools 9.0 relies on into an error.
+torch==2.7.0
+coremltools==9.0
+numpy==2.2.6
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+av
+shapely
+scipy==1.18.1
+fonttools==4.69.1
+pyyaml
+tqdm

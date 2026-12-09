@@ -31,9 +31,9 @@ from qts.model.chain import _EPS, _U_MAX, N_SCALES
 from qts.model.qts import QTSModel
 
 
-def _chain_maps(att: torch.Tensor, use: torch.Tensor, qlen: int, radius: int) -> tuple[torch.Tensor, ...]:
+def _chain_maps(att: torch.Tensor, use: torch.Tensor, qlen: int, radius: int, length: int | None = None) -> tuple[torch.Tensor, ...]:
     """``qts.model.chain.chain_maps`` for one query of constant shape: att (1, L, h, w), use (1, L, 1, 1) bool."""
-    length = att.shape[1]
+    length = int(att.shape[1]) if length is None else length  # a constant when given (traced shape reads do not convert)
     k = 2 * radius + 1
     supp = torch.where(use, att, torch.ones_like(att))  # spaces and padding pass through
     one = torch.ones_like(att[:, :1])
@@ -66,10 +66,16 @@ class SingleQueryGraph(nn.Module):
     of 32. Trace it (``torch.jit.trace``) with example inputs of the wanted size.
     """
 
-    def __init__(self, model: QTSModel, length: int, qmask: torch.Tensor | None = None, qink: torch.Tensor | None = None) -> None:
+    def __init__(
+        self, model: QTSModel, length: int, qmask: torch.Tensor | None = None, qink: torch.Tensor | None = None,
+        size: tuple[int, int] | None = None,
+    ) -> None:
         super().__init__()
         self.model = model
         self.length = length
+        # (H, W) of the input image when known: the stride-8 grid size becomes a Python constant instead of a traced
+        # shape read (coremltools 9 cannot convert ``int()`` of a traced size)
+        self.hw8 = (size[0] // 8, size[1] // 8) if size is not None else None
         qmask = torch.ones(length, dtype=torch.bool) if qmask is None else qmask.reshape(length).bool()
         qink = qmask if qink is None else qink.reshape(length).bool()
         self.register_buffer("qmask", qmask, persistent=False)
@@ -79,18 +85,13 @@ class SingleQueryGraph(nn.Module):
         self.qlen = int(qmask.sum())
 
     def forward(self, image: torch.Tensor, tok: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        return self.head(*encode_frame(self.model, image), tok[0, 0], q.reshape(1, -1))
+
+    def head(self, p_hat: torch.Tensor, slim8: torch.Tensor, ctx8: torch.Tensor, t: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        """The query part on top of ``encode_frame``: t (L, tok_dim) is this query's ``tok``, q (1, tok_dim)."""
         m, length = self.model, self.length
         al = m.aligner
-        # ---- frame encoder
-        f4, f8, _ = m.backbone((image * (1.0 / 255.0) - 0.45) * 4.0)
-        p = m.embed(f4)
-        p = p / p.abs().amax(1, keepdim=True).clamp_min(1e-4)  # largest component 1: the squares are safe in fp16
-        # same floor as QTSModel.encode_image: a cell whose embedding is exactly zero would give 0 / 0 = NaN
-        p_hat = p / torch.sqrt((p * p).sum(1, keepdim=True)).clamp_min(1e-4)
-        slim8 = m.slim8(F.pixel_unshuffle(m.slim4(f4), 2))
-        ctx8 = m.ctx8(f8)
         # ---- alignment: 1x1 convolutions with the query as weights, softmax over (characters + null)
-        t = tok[0, 0]  # (L, tok_dim)
         vals = torch.cat([al.val(t), self.pos.to(t.dtype)], -1)  # (L, value_dim + 4); index features are zero on padding
         s = al.scale()
         keys = F.normalize(al.key(t), dim=-1, eps=1e-6) * s
@@ -106,14 +107,53 @@ class SingleQueryGraph(nn.Module):
         if m.chain is not None:
             ch = m.chain
             att8 = F.max_pool2d(att, 2)
-            h8, w8 = att8.shape[-2:]
+            h8, w8 = self.hw8 if self.hw8 is not None else (int(att8.shape[-2]), int(att8.shape[-1]))
             use, qlen = self.use, self.qlen
-            fine = F.max_pool2d(torch.cat(_chain_maps(att8, use, qlen, ch.radius), 1), 3, 1, 1)  # (1, 3, h8, w8)
-            odd = bool(int(h8) % 2 or int(w8) % 2)
-            coarse = torch.cat(_chain_maps(F.max_pool2d(att8, 2, 2, ceil_mode=odd), use, qlen, ch.radius), 1)
+            fine = F.max_pool2d(torch.cat(_chain_maps(att8, use, qlen, ch.radius, length), 1), 3, 1, 1)  # (1, 3, h8, w8)
+            odd = bool(h8 % 2 or w8 % 2)
+            coarse = torch.cat(_chain_maps(F.max_pool2d(att8, 2, 2, ceil_mode=odd), use, qlen, ch.radius, length), 1)
             coarse = F.interpolate(F.max_pool2d(coarse, 3, 1, 1), scale_factor=2.0, mode="nearest")[:, :, :h8, :w8]
             mm = torch.cat([fine[:, :1], coarse[:, :1]], 1)  # (1, 2, h8, w8): M per scale
             temp = ch.log_temp.exp().clamp(0.2, 5.0).view(1, N_SCALES, 1, 1)
             u = ((torch.log(mm + _EPS) - ch.bounded_log_theta().view(1, N_SCALES, 1, 1)) / temp).clamp(-_U_MAX, _U_MAX)
             feats = torch.cat([mm, u / _U_MAX, fine[:, 1:2], coarse[:, 1:2], fine[:, 2:3], coarse[:, 2:3]], 1)
-        return m.aggregator(x8, slim8, ctx8, q.reshape(1, -1), feats)
+        return m.aggregator(x8, slim8, ctx8, q, feats)
+
+
+def encode_frame(model: QTSModel, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Frame encoder of the export graphs: image (1, 3, H, W) float 0..255 -> (p_hat, slim8, ctx8)."""
+    m = model
+    f4, f8, _ = m.backbone((image * (1.0 / 255.0) - 0.45) * 4.0)
+    p = m.embed(f4)
+    p = p / p.abs().amax(1, keepdim=True).clamp_min(1e-4)  # largest component 1: the squares are safe in fp16
+    # same floor as QTSModel.encode_image: a cell whose embedding is exactly zero would give 0 / 0 = NaN
+    p_hat = p / torch.sqrt((p * p).sum(1, keepdim=True)).clamp_min(1e-4)
+    slim8 = m.slim8(F.pixel_unshuffle(m.slim4(f4), 2))
+    return p_hat, slim8, m.ctx8(f8)
+
+
+class MultiQueryGraph(nn.Module):
+    """A fixed SET of queries in ONE static graph: the frame encoder runs once, then one ``SingleQueryGraph`` head per
+    query, all on the device. image (1, 3, H, W) float 0..255, tok (1, K, Lmax, tok_dim) (query k in its first L_k
+    rows), q (1, K, tok_dim) -> (1, 13 * K, H/4, W/4): query k owns channels 13k .. 13k + 12 (match logit + geometry).
+
+    ``shapes`` is one ``(length, qmask, qink)`` per query, as for ``SingleQueryGraph``. Every head is the
+    single-query function (same ops, same constants), so query k of this graph equals ``SingleQueryGraph`` for it.
+    Built for a query list that changes rarely (a word list): the frame encoder, most of the time of a single-query
+    graph, is paid once instead of K times, and nothing leaves the Neural Engine between the encoder and the heads.
+    """
+
+    def __init__(
+        self, model: QTSModel, shapes: list[tuple[int, torch.Tensor | None, torch.Tensor | None]], size: tuple[int, int] | None = None
+    ) -> None:
+        super().__init__()
+        if not shapes:
+            raise ValueError("MultiQueryGraph needs at least one query shape")
+        self.model = model
+        self.heads = nn.ModuleList(SingleQueryGraph(model, length, qmask, qink, size) for length, qmask, qink in shapes)
+        self.lengths = [h.length for h in self.heads]
+
+    def forward(self, image: torch.Tensor, tok: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        p_hat, slim8, ctx8 = encode_frame(self.model, image)
+        outs = [h.head(p_hat, slim8, ctx8, tok[0, k, : self.lengths[k]], q[0, k : k + 1]) for k, h in enumerate(self.heads)]
+        return torch.cat(outs, 1)
