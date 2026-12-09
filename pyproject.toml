@@ -3,6 +3,8 @@ name = "qts"
 version = "0.1.0"
 description = "Query-conditioned text spotting: locate a query string in video frames (end-to-end, trained from scratch)"
 requires-python = ">=3.12,<3.13"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "torch>=2.6",
     "torchvision",
@@ -22,7 +24,7 @@ dependencies = [
 dev = ["pytest", "ruff", "black", "isort"]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

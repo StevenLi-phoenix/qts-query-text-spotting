@@ -330,3 +330,7 @@ docs/DESIGN.md        设计规格
 CHANGELOG.md          变更记录
 data/ runs/ assets/   数据、训练产物、案例素材（不进 git）
 ```
+
+## 许可证
+
+代码和权重：[MIT](LICENSE)。Hugging Face 上存档的查询字形字体沿用各自的许可证（Noto 为 SIL OFL 1.1，DejaVu 为 Bitstream Vera 许可证，全文见 `fonts/LICENSES/`）。

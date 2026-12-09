@@ -98,3 +98,8 @@ docs/DESIGN.md  specification
 
 Data, weights and run outputs are not in git; weights, training logs, evaluation reports and labels are archived on
 [Hugging Face](https://huggingface.co/Steven10429/qts-query-text-spotting).
+
+## License
+
+Code and weights: [MIT](LICENSE). The query-glyph fonts archived on Hugging Face keep their own licenses
+(SIL OFL 1.1 for Noto, the Bitstream Vera license for DejaVu; texts in `fonts/LICENSES/`).
