@@ -60,9 +60,11 @@ English:
 - Built QTS, a 5.6M-parameter query-conditioned text spotter trained from scratch on synthetic video, reaching 0.999 AP at IoU 0.7 on hand-labelled animated subtitles versus 0.114 for an OCR-pipeline baseline.
 - Designed the synthetic data and evaluation pipeline (text over game footage, real H.264 degradation, hand-labelled real recordings, same-scorer OCR baseline) and trained the final model in 13 h on one RTX 4070 Ti SUPER, 26 h from first commit to final weights.
 - Deployed the model to the Apple Neural Engine via Core ML at 13.9–14.3 ms per 1280×736 frame (OCR baseline: ~150 ms/frame on GPU); the masking pipeline covered 280/280 target instances in a real recording with zero misses.
+- Built a multi-query Core ML runtime for a Mac mini M4: a whole word list compiles into one graph (frame encoder once, every query head on the Neural Engine), 210 ms vs ~520 ms per frame on PyTorch MPS for 45 queries.
 
 中文：
 
 - 设计并从零训练查询式文字定位模型 QTS（560 万参数），在人工标注的动画字幕上 IoU 0.7 口径 AP 达 0.999，同口径 OCR 流水线基线为 0.114。
 - 搭建合成数据与评测流程（游戏录像上叠字、真实 H.264 退化、人工标注真实录像、同一打分器的 OCR 基线），单张 RTX 4070 Ti SUPER 训练 13 小时，从第一个提交到最终权重共 26 小时。
 - 经 Core ML 部署到 Apple 神经引擎，1280×736 每帧 13.9–14.3 毫秒（OCR 基线 GPU 上约 150 毫秒）；打码流程在真实录像上盖住全部 280 个目标实例、零漏检。
+- 为 Mac mini M4 做了多查询 Core ML 运行时：整份词表编成一张图（帧编码一次、所有查询头留在神经引擎上），45 个查询每帧 210 毫秒，PyTorch MPS 约 520 毫秒。
