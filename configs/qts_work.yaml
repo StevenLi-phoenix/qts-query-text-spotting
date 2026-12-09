@@ -97,8 +97,11 @@ data:
   # fuzzy matching (user decision): a query one edit away from an on-screen string of >= 6 inked characters is a
   # positive with that string's box (a deliberately misspelled name / insult must be masked too); shorter strings
   # keep their one-edit variants as negatives. 0 restores the strict behaviour.
+  # Half of those draws are edited further (>= max(3, 20 % of the length) edits) and stay negatives: after 20k steps
+  # with one-edit positives only, two similar subtitles 4 edits apart started to fire on each other (ksp_subs P 0.997 -> 0.88).
   query_sampler_kwargs:
     fuzzy_min_len: 6
+    multi_edit_frac: 0.5
   generator_cfg: null
   split: train
   root: ''

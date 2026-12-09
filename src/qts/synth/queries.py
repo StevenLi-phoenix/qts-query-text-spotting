@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import cv2
@@ -445,6 +446,34 @@ def _candidates(idx: LabelIndex, rng: np.random.Generator, max_len: int) -> dict
     return c
 
 
+def edit_distance(a: str, b: str) -> int:
+    """Levenshtein distance (insert / delete / substitute, each 1)."""
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _multi_edit(
+    src: str, start: str, rng: np.random.Generator, n_min: int, on_screen: Callable[[str], bool], max_len: int
+) -> str | None:
+    """Keep editing ``start`` (already one edit from ``src``) until it is ``n_min`` edits from ``src``; None when
+    that fails or the result is on screen."""
+    cur = start
+    for _ in range(4 * n_min + 8):
+        if edit_distance(src, cur) >= n_min:
+            break
+        nxt = make_near_negatives(cur, rng, 1, kinds=FUZZY_KINDS, max_len=max_len)
+        if nxt:
+            cur = nxt[0][0]
+    if edit_distance(src, cur) < n_min or on_screen(cur):
+        return None
+    return cur
+
+
 def sample_queries(
     label: FrameLabel,
     rng: np.random.Generator,
@@ -455,6 +484,7 @@ def sample_queries(
     neg_weights: dict[str, float] | None = None,
     max_ignore_only: float = 0.1,
     fuzzy_min_len: int = 0,
+    multi_edit_frac: float = 0.5,
 ) -> list[QueryTarget]:
     """``k`` queries with ground truth for one frame: ~``pos_frac`` positives, rest verified negatives.
 
@@ -462,6 +492,10 @@ def sample_queries(
     (substitute / confusable / swap / insert / delete) from an on-screen string with at least that many inked
     characters is a positive whose box is the box of the on-screen string (``Span.char_quads`` empty: the
     characters no longer correspond one to one). Shorter strings keep their one-edit variants as negatives.
+    So that "one edit" does not grow into "roughly similar", ``multi_edit_frac`` of these draws are edited
+    further instead, until they are at least max(3, 20 % of the inked length) edits away from the on-screen
+    string, and stay negatives (``neg_kind`` "multi_edit"): another player's similar name, a different
+    subtitle with the same ending.
 
     Queries whose only occurrences are ambiguous (ignore spans, e.g. tiny or faded text) can be
     returned with ``neg_kind=None`` and no spans (at most ``max_ignore_only`` of ``k``); they carry
@@ -517,9 +551,14 @@ def sample_queries(
         negs = make_near_negatives(src, rng, 1, kinds=neg_w, forbid=on_screen, max_len=max_len)
         for s, kind in negs:
             fuzzy = None
-            if fuzzy_min_len > 0 and kind in FUZZY_KINDS and sum(1 for c in src if not c.isspace()) >= fuzzy_min_len:
+            n_ink = sum(1 for c in src if not c.isspace())
+            if fuzzy_min_len > 0 and kind in FUZZY_KINDS and n_ink >= fuzzy_min_len:
                 tq = _target(idx, src, None, MIN_PX, MIN_OPACITY)
-                if tq.spans or tq.ignore_spans:  # the source really is on screen: its variant matches there
+                if (tq.spans or tq.ignore_spans) and multi_edit_frac > 0 and rng.random() < multi_edit_frac:
+                    far = _multi_edit(src, s, rng, max(3, int(np.ceil(0.2 * n_ink))), on_screen, max_len)
+                    if far is not None:
+                        s, kind = far, "multi_edit"
+                elif tq.spans or tq.ignore_spans:  # the source really is on screen: its variant matches there
                     fuzzy = QueryTarget(
                         text=s,
                         spans=[replace(sp, char_quads=[]) for sp in tq.spans],

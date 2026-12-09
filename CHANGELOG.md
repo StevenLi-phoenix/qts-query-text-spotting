@@ -28,6 +28,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 - Priorities set by the user: accurate boxes are the hard line, 16.6 ms per frame on a Mac mini M4 is the ideal, single-stage only, 1080p sources resized to the network input.
 - Training config `configs/qts_work.yaml`: geometry loss weight 3, mixed-scale views weighted towards native scale, full KSP set in the in-loop eval.
 - Fuzzy matching (user decision): a query one edit away from an on-screen string of 6+ inked characters is a positive with that string's box (`sample_queries(fuzzy_min_len=6)`); the scorer leaves such queries out of the false positives (`--fuzzy-min-len`).
+- Multi-edit negatives (`neg_kind` `multi_edit`): strings at least max(3, 20 % of the length) edits away from an on-screen string stay negatives, so fuzzy matching does not grow into "roughly similar".
 - Training schedule shortened to 180k steps (plateau from 50k to 100k at high learning rate).
 - Match loss uses symmetric focal weights (`focal_alpha` 0.5, was 0.25): real matches no longer sit below the 0.5 threshold.
 - Decode scores components by their core cells by default (was the mean over all cells above `bin_thr`).
