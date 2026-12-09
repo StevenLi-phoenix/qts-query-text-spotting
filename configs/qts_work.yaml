@@ -16,7 +16,7 @@
 #   36 %  plain crops at native scale
 # Mixed view sizes (data.views, below): half of the steps are 16 x 640x640 crops, half are 6 x whole 736x1280 frames
 # (full-frame views; boxes of long subtitle lines are never cut and the global attention sees the deployment grid).
-# 250k steps is about 17 h at 4.1 it/s (batch 16 x 6 queries, chain check on), plus the periodic evals
+# 180k steps (planned 250k, shortened at step 100k) at about 4.3 it/s, plus the periodic evals
 # (run at train.eval_scales; data/eval/ksp_subs is included to watch large, long and vertical subtitles).
 #
 # Wider backbone, same weights to start from (function preserving, see qts.model.widen): stride-8/16 x 1.25
