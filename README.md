@@ -23,8 +23,8 @@ substring matching) is scored by the same code.
 
 | | QTS | OCR pipeline |
 |---|---:|---:|
-| Animated subtitles, strict AP@IoU 0.7 | **0.999** | 0.138 |
-| Animated subtitles, instances covered ≥ 90% (same run as the baseline; 99.6% after a label fix) | **93.6%** | 77.0% |
+| Animated subtitles, strict AP@IoU 0.7 | **0.999** | 0.114 |
+| Animated subtitles, instances covered ≥ 90% | **99.6%** | 81.1% |
 | Game recording, one-edit variants of the target name found | **93.3%** | 75.4% |
 | Game recording, full pipeline (detect → track → margin): target instances covered ≥ 90% | **100%** (0 missed) | — |
 | Corner error, mean / P90 (× text height), recording · subtitles | 0.098 / 0.149 · 0.089 / 0.151 | — |
