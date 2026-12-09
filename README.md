@@ -36,14 +36,14 @@ source .venv/bin/activate
 
 ## 快速开始：给视频打码或替换
 
-前提：有一个训练好的权重（`runs/<name>/best.pt`，权重不在 git 里）和一个源视频。下文以 `runs/qts_s3/best.pt` 为例。
+前提：有一个训练好的权重（`runs/<name>/final.pt` / `best.pt`，权重不在 git 里）和一个源视频。下文以最终权重 `runs/qts_s3/final.pt` 为例。
 
-流程是「检测 → 成品」两步；`qts.track` 是可选的中间步骤，用来单独看轨迹或打分。
+流程是「检测 → 成品」两步（跟踪、补洞、平滑、边距在第二步里自动做）；`qts.track` 是可选的中间步骤，用来单独看轨迹或打分。**一条命令从视频到成品**：`tools/e2e_demo.sh`（下面最后给出）。
 
 ### 1. 检测：`qts.video`
 
 ```bash
-python -m qts.video --video in.mp4 --ckpt runs/qts_s3/best.pt \
+python -m qts.video --video in.mp4 --ckpt runs/qts_s3/final.pt \
     --query "玩家名" --query "另一个要打码的串" \
     --out out/dets.jsonl --device cuda
 ```
@@ -53,10 +53,12 @@ python -m qts.video --video in.mp4 --ckpt runs/qts_s3/best.pt \
 - `--start` / `--end`（秒）只处理一段；`--stride N` 每 N 帧跑一次模型，其余帧由后面的跟踪补插。
 - 输出 `out/dets.jsonl`：每个（帧，查询）一行，含 `frame`、`pts`（源文件里的时间戳）、`cut`（镜头切换分数，>=1.0 算切镜）、`size`（源视频宽高）、`dets`（四角点、分数）和 `ms`。同时写 `out/dets.jsonl.timing.json`（解码、缩放、主干、查询头、后处理各阶段耗时）。
 - **输入尺寸**：`--input-size auto|native|WxH`，默认 `auto`。源帧比 1280×720 大时先按比例缩进 1280×720 再推理（只缩不放，竖屏用 720×1280），所以 1080p 源实际在 1280×720 上跑；`dets.jsonl` 里的四角点始终是**源视频像素坐标**。`native` 在源分辨率上直接跑，`WxH` 缩进指定框（例如 `960x544`，更快，精度要自己评估）。
-- **分数阈值在哪调**：
+- **分数阈值在哪调**（默认值按最终权重的分数分布定：真匹配大多 0.9 以上，最难的模糊、重叠、淡出实例在 0.3–0.5，场景里的误检从 0.3 起）：
   - `--min-score`（默认 0.3）：检测阶段，连通域分数低于它就不输出。`--bin-thr`（默认 0.3）是匹配图二值化阈值。
-  - 跟踪阶段（`qts.track` 和 `qts.apply` 共用同一组配置）：`tracker.high_score`（默认 0.5）以上的检测才能起新轨迹，`tracker.low_score`（默认 0.15）到 high 之间的只能延长已有轨迹；后处理 `post.iso_score`（默认 0.6）以下且孤立的检测会被丢掉。用 `--set tracker.high_score=0.4 --set post.iso_score=0.4` 这样的写法覆盖。
-  - 打码优先保召回：想多盖就把 `--min-score` 和 `tracker.high_score` 一起调低；想压近似串误报就调高。
+  - 跟踪阶段（`qts.track` 和 `qts.apply` 共用同一组配置）：`tracker.high_score`（默认 **0.4**；`qts.apply replace` 默认 0.6）以上的检测才能起新轨迹，`tracker.low_score`（默认 0.15）到 high 之间的只能延长已有轨迹；后处理 `post.iso_score`（默认 0.6）以下且孤立的检测会被丢掉。用 `--set tracker.high_score=0.5 --set post.iso_score=0.4` 这样的写法覆盖。
+  - 打码优先保召回：起轨 0.4（案例视频里 0.4–0.5 的真实例是远处的 3D 名牌，起轨 0.5 会整条漏掉；0.3 则开始在场景里起假轨迹）；替换会把译文贴在画面上，一次误检比漏一次更难看，所以起轨 0.6。想多盖就把 `--min-score` 和 `tracker.high_score` 一起调低；想压近似串误报就调高。
+  - **多个查询一起跑**时有跨查询仲裁：两个不同查询的检测落在同一处文字上（四边形 IoU ≥ `tracker.xq_iou` 0.5），且一个的分数比另一个高 `tracker.xq_margin`（0.05）以上，低的那个丢掉。`Bill's Mun Rocket` / `Bob's Mun rocket` 这类相近字幕互相命中（互相 0.3–0.9，真串 0.97）靠这条消解；两个分数相近的查询（确实在同一行上）都保留；`--set tracker.xq_iou=0` 关掉。单查询时没有对手，近似串仍按模糊匹配语义命中。
+  - **边距**（`post.*`，打码用，漏一帧就是露出）：`margin_px` 1.5（720 行画面为基准，按视频高度缩放，1080p 源是 2.25 px）+ `margin_h` / `margin_w` 各 0.05 倍字高（上下 / 左右两端）+ 运动量项（`margin_motion` 0.5 倍帧间位移，封顶 0.3 倍字高）；首尾各外扩 `head_extend` / `tail_extend` 2 帧，补洞最长 `max_fill_gap` 10 帧。案例视频（14 px 高的小字）上整条流程打码的盖住率 ≥90% 的占比 100%、溢出约 28%；只用裸框是 77%，只外扩 2 px 才到 100%（最差实例 90%），默认边距的最差实例 92%。
 - `--scales 1.0,0.5` 多尺度推理，约 1.7 倍耗时，仅供离线使用；`qts.video` 没有 `--verify`（分段核对只在 `qts.infer` 里）。
 
 ### 2. （可选）跟踪：`qts.track`
@@ -67,7 +69,7 @@ python -m qts.track --pred out/dets.jsonl --out out/tracked.jsonl
 
 做跨帧关联（ByteTrack 式两轮匹配）、补洞、时间平滑、首尾外扩和安全边距，写出带 `track_id` 的预测 JSONL，供 `qts.eval score` 打 IDF1 和抖动。`--no-post` 只关联不后处理，`--index` 给没有时间戳的评测集提供时间。
 
-注意：`tracked.jsonl` 不带 `pts` / `cut` / `size`，**不要把它交给 `qts.apply`**。`qts.apply` 内部自己做同一套跟踪和后处理，输入用 `dets.jsonl`。
+注意：`tracked.jsonl` 不带 `pts` / `cut` / `size`，**不要把它交给 `qts.apply`**。`qts.apply` 内部自己做同一套跟踪和后处理，输入用 `dets.jsonl`；想只拿最终多边形不渲染，用 `qts.apply export`（下面）。
 
 ### 3. 成品：`qts.apply mask|replace`
 
@@ -80,10 +82,20 @@ python -m qts.apply replace --video in.mp4 --pred out/dets.jsonl --out out/repla
     --replace "Bill's Mun Rocket=比尔的登月火箭"
 ```
 
-- 输入是 `qts.video` 的 `dets.jsonl`，输出是 libx264 编码的视频，原音轨直接拷贝（`--audio copy|aac|none`）。输出帧保持源视频的时间戳，变帧率也一样。
+- 输入是 `qts.video` 的 `dets.jsonl`（只处理 `--query` 指定的查询；替换时取 `--replace` 的键），输出是 libx264 编码的视频，原音轨直接拷贝（`--audio copy|aac|none`）。输出帧保持源视频的时间戳，变帧率也一样。
 - 打码只填多边形，不画外接矩形；形状、边距、轨迹平滑都来自跟踪后处理。`--debug` 在成品上叠画四角点和 track id，`--save-traces` 把后处理后的逐帧四角点写出来。
 - 打码常用项：`--block`（马赛克格子相对字高的比例）、`--blur-sigma`、`--fill-color R,G,B|mean`、`--feather`。
-- 替换常用项：`--replace QUERY=TEXT`（可重复）、`--erase inpaint|blur|bar|none`、`--font`、`--color`、`--outline`、`--fit contain|stretch`、`--align left|center|right`、`--opacity`。
+- 替换常用项：`--replace QUERY=TEXT`（可重复）、`--erase inpaint|blur|bar|none`、`--font`、`--color`、`--outline`、`--fit contain|stretch`、`--align left|center|right`、`--opacity`。译文的字高（含描边）填满四角点的高度；擦除的是不带安全边距的四边形外扩 `erase_pad`，成行的文字（宽高比 ≥1.5）在四边形自己的坐标系里按上下两侧的像素逐列插值填补，不会把左右邻居的颜色拖进来；长查询里嵌着的短查询（`Bill` 在 `Bill's Mun Rocket` 开头）只写长的那个。译文不跟随原字幕的淡入淡出（始终不透明）。
+- **只导出最终多边形、不渲染**：`python -m qts.apply export --video in.mp4 --pred out/dets.jsonl --save-traces out/traces.jsonl`，跟踪、补洞、平滑、边距和 `mask` / `replace` 完全相同；加 `--eval-root DIR --eval-pred pred.jsonl [--eval-scale S --eval-clip CLIP]` 还会把多边形按评测集图像的时间 `t` 写成预测文件，直接给 `qts.eval score`（`--thr 0.001`，每个多边形都算）。整条流程的评测脚本是 `tools/e2e_eval.py`（盖住率、漏掉数、负帧误打码、溢出、ID 切换、抖动；`--variant` 一次比多组参数）。
+
+### 一条命令：`tools/e2e_demo.sh`
+
+```bash
+tools/e2e_demo.sh --video in.mp4 --out runs/final/e2e/demo --query "玩家名" --start 200 --end 215    # 马赛克
+tools/e2e_demo.sh --video in.mp4 --out runs/final/e2e/demo --mode replace --replace "Bill's Mun Rocket=比尔的 Mun 火箭"
+```
+
+检测、跟踪和渲染三步串起来；`--out` 目录里有 `dets.jsonl`、`traces.jsonl`（渲染实际用的逐帧多边形）、`out.mp4` 和两步的日志。可选 `--ckpt`（默认 `runs/qts_s3/final.pt`）、`--device`（默认 `cuda`）、`--style`、`--min-score`、`--set`。
 - 编码：`--crf`、`--preset`、`--codec`、`--enc-threads`。轨迹：`--no-track`（每个检测各自成一条一帧的轨迹，不做任何后处理）、`--no-post`、`--set GROUP.FIELD=VALUE`。
 
 ### 单张图或评测集推理：`qts.infer`
@@ -268,6 +280,8 @@ tools/
   diag/               诊断工具
   bench_mac/          CoreML 导出与 Mac 测速套件
   final_eval.py       一条命令的最终评测
+  e2e_eval.py         检测 → 跟踪 → 边距整条流程的评测（打码口径）
+  e2e_demo.sh         视频 → 打码 / 替换成品的一条命令
 tests/                单元和集成测试
 docs/DESIGN.md        设计规格
 CHANGELOG.md          变更记录

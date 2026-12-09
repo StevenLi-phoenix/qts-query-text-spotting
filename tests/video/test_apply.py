@@ -254,3 +254,36 @@ def test_cross_query_arbitration_keeps_the_stronger_reading_of_the_same_text() -
     both = {"a": [TrackDet(q, 0.95)], "b": [TrackDet(q, 0.93)]}
     assert all(len(v) == 1 for v in arbitrate_queries(both, 0.5, 0.05).values())
     assert arbitrate_queries(per, 0.0, 0.05) is per
+
+
+def test_replace_text_ink_fills_the_quad_height_and_nested_short_queries_are_dropped() -> None:
+    from types import SimpleNamespace
+
+    from qts.apply import drop_nested
+
+    rr = ReplaceRenderer(ReplaceStyle(outline="auto"))
+    can = rr.canvas("比尔的 Mun 火箭", 400, 60, np.array([255.0, 255, 255]), np.array([90.0, 90, 90]))
+    rows = np.where(can[..., 3].max(axis=1) > 0.5)[0]
+    assert 0.8 * 60 <= rows.max() - rows.min() + 1 <= 60  # glyphs + outline use (nearly) the whole quad height, never more
+    big = np.array([[10, 10], [410, 10], [410, 70], [10, 70]], np.float32)
+    part = np.array([[10, 10], [90, 10], [90, 70], [10, 70]], np.float32)  # "Bill" at the start of the line
+    other = part + [600, 0]  # a "Bill" elsewhere stays
+    mk = lambda q: SimpleNamespace(query=q)  # noqa: E731
+    items = [(mk("Bill's Mun Rocket"), big, 0.9, 0), (mk("Bill"), part, 0.9, 0), (mk("Bill"), other, 0.9, 0)]
+    kept = drop_nested(items, {"Bill's Mun Rocket": "x", "Bill": "y"})
+    assert [(i[0].query, float(i[1][0, 0])) for i in kept] == [("Bill's Mun Rocket", 10.0), ("Bill", 610.0)]
+    assert len(drop_nested(items, {"Bill": "y"})) == 3  # the longer query is not being replaced: nothing covers the short one
+
+
+def test_erase_between_fills_a_text_line_from_the_rows_above_and_below_without_dragging_in_side_colours() -> None:
+    img = np.zeros((120, 400, 3), np.uint8)
+    img[:60] = (200, 0, 0)
+    img[60:] = (0, 0, 200)  # background: red above y=60, blue below
+    img[:, :40] = (0, 200, 0)  # a green neighbour on the left that must not bleed into the hole
+    img[50:70, 100:300] = (255, 255, 255)  # the "text"
+    q = np.array([[100, 50], [300, 50], [300, 70], [100, 70]], np.float32)
+    ReplaceRenderer(ReplaceStyle()).erase(img, q, np.zeros(3))
+    assert img[52:68, 102:298, 1].max() < 60  # the white text is gone (its green channel was 255; the surroundings have none)
+    mid = img[60, 150:250].astype(int)
+    assert (mid[:, 1] < 40).all()  # no green from the left neighbour
+    assert abs(int(img[52, 200, 0]) - 200) < 40 and abs(int(img[68, 200, 2]) - 200) < 40  # top rows keep the upper colour, bottom rows the lower

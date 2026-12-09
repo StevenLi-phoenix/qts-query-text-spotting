@@ -51,7 +51,10 @@ from qts.track import (
     TrackDet,
     TrackerConfig,
     configs_from_args,
+    _ccw,
+    expand_quad,
     postprocess,
+    quad_area,
     quad_hw,
     read_sequences,
     run_tracker,
@@ -63,6 +66,10 @@ from qts.types import Detection
 from qts.video import iter_frames, list_frame_times, probe
 
 log = logging.getLogger(__name__)
+
+# replace pastes visible text: a false hit (score 0.4-0.5 on scenery) is worse than a missed one, so tracks start higher than for masking
+REPLACE_DEFAULTS = ("tracker.high_score=0.6",)  # user --set values come after and win
+NESTED_INSIDE = 0.6  # replace mode: a quad this much inside a longer replaced query's quad is part of it
 
 DEFAULT_FONTS = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -246,8 +253,12 @@ class ReplaceRenderer:
         patch = img[y0:y1, x0:x1]
         m = _poly_mask(quad, roi, grow=pad)
         if st.erase == "inpaint":
-            mk = (m > 0.3).astype(np.uint8) * 255
-            patch[:] = cv2.inpaint(np.ascontiguousarray(patch), mk, 3, cv2.INPAINT_TELEA)
+            w = quad_hw(quad)[1]
+            if w >= 1.5 * h and h >= 8:  # a line of text: interpolate between the rows above and below it, in the quad's own frame
+                self._erase_between(img, quad, pad, h)
+            else:
+                mk = (m > 0.3).astype(np.uint8) * 255
+                patch[:] = cv2.inpaint(np.ascontiguousarray(patch), mk, 3, cv2.INPAINT_TELEA)
         elif st.erase == "blur":
             sg = max(0.5 * h, 2.0)
             k = int(sg * 3) * 2 + 1
@@ -259,12 +270,46 @@ class ReplaceRenderer:
         else:
             raise ValueError(f"unknown erase mode {st.erase}")
 
+    def _erase_between(self, img: np.ndarray, quad: np.ndarray, pad: float, h: float) -> None:
+        """Fill the (grown) quad by interpolating, column by column, between the context rows just above and just below it in
+        the quad's upright frame. Unlike a general inpaint it never drags the colour of a neighbour on the left / right (a face,
+        an icon) into a long hole; a vertical structure crossing the text simply continues straight through."""
+        hole = expand_quad(quad, pad, pad)
+        hh, ww = quad_hw(hole)
+        ctx = max(3.0, 0.15 * hh)
+        big = expand_quad(hole, 0, ctx)  # hole + context rows above and below
+        wc, hb = max(int(round(ww)), 4), max(int(round(hh + 2 * ctx)), 8)
+        c = max(int(round(ctx)), 2)
+        hc = hb - 2 * c
+        can = _canonical(img, big, wc, hb).astype(np.float32)
+        sg = max(0.25 * hh, 1.0)
+        k = int(sg * 3) * 2 + 1
+        top = cv2.GaussianBlur(can[:c].mean(axis=0, keepdims=True), (k, 1), sg, borderType=cv2.BORDER_REPLICATE)  # (1, wc, 3)
+        bot = cv2.GaussianBlur(can[hb - c :].mean(axis=0, keepdims=True), (k, 1), sg, borderType=cv2.BORDER_REPLICATE)
+        a = ((np.arange(hc, dtype=np.float32) + 0.5) / hc)[:, None, None]
+        fill = (1 - a) * top + a * bot  # (hc, wc, 3)
+        canv = can.copy()
+        canv[c : c + hc] = fill
+        roi = _roi(big, img.shape, 2)
+        if roi is None:
+            return
+        x0, y0, x1, y1 = roi
+        src = np.array([[0, 0], [wc, 0], [wc, hb], [0, hb]], np.float32)
+        m = cv2.getPerspectiveTransform(src, (big - [x0, y0]).astype(np.float32))
+        warped = cv2.warpPerspective(canv, m, (x1 - x0, y1 - y0), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        mask = _poly_mask(hole, roi, feather=max(1.0, 0.04 * h))[:, :, None]
+        patch = img[y0:y1, x0:x1]
+        patch[:] = np.clip(warped * mask + patch.astype(np.float32) * (1 - mask), 0, 255).astype(np.uint8)
+
     def canvas(self, text: str, wc: int, hc: int, fg: np.ndarray, bg: np.ndarray) -> np.ndarray:
         """Premultiplied RGBA float canvas (hc, wc, 4) with the text laid out inside the quad rectangle."""
         st = self.st
-        size = max(int(round(st.fill_h * hc)), 6)
-        font = _font(st.font, size)
         ow = max(int(round(st.outline_w * hc)), 1) if st.outline is not None else 0
+        # font size: the INK (glyphs + outline, the same convention as the detected quad) fills ``fill_h`` of the quad height
+        t0, b0 = _font(st.font, 100).getbbox(text, stroke_width=ow)[1::2]
+        ink100 = max(b0 - t0 - 2 * ow, 1)
+        size = max(int(round((st.fill_h * hc - 2 * ow) * 100.0 / ink100)), 6)
+        font = _font(st.font, size)
         l, t, r, b = font.getbbox(text, stroke_width=ow)
         tw, th = r - l, b - t
         pad = ow + 2
@@ -290,16 +335,17 @@ class ReplaceRenderer:
         elif lw > wc:
             sx = wc / lw
         nw, nh = max(int(round(lw * sx)), 1), lh
-        if lh > hc:  # outline pushed it past the quad height
-            s = hc / lh
-            nw, nh = max(int(round(lw * sx * s)), 1), hc
+        if th > hc:  # ink taller than the quad (tiny quads, the 6 px font floor)
+            s = hc / th
+            nw, nh = max(int(round(lw * sx * s)), 1), max(int(round(lh * s)), 1)
         if (nw, nh) != (lw, lh):
             arr = cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)
         can = np.zeros((hc, wc, 4), np.float32)
         ox = {"left": 0, "center": (wc - nw) // 2, "right": wc - nw}[st.align]
         oy = (hc - nh) // 2
+        sx0, sy0 = max(-ox, 0), max(-oy, 0)  # the transparent pad around the ink may stick out of the quad: crop it evenly
         x0, y0 = max(ox, 0), max(oy, 0)
-        sub = arr[: hc - y0, : wc - x0]
+        sub = arr[sy0 : sy0 + hc - y0, sx0 : sx0 + wc - x0]
         can[y0 : y0 + sub.shape[0], x0 : x0 + sub.shape[1]] = sub
         can[..., :3] *= can[..., 3:4]  # premultiply
         return can
@@ -326,6 +372,32 @@ class ReplaceRenderer:
         patch = img[y0:y1, x0:x1].astype(np.float32)
         patch = warped[..., :3] * 255.0 * st.opacity + patch * (1 - a)
         img[y0:y1, x0:x1] = np.clip(patch, 0, 255).astype(np.uint8)
+
+
+def drop_nested(items: Sequence[tuple[Any, np.ndarray, float, int]], mapping: dict[str, str]) -> list[tuple[Any, np.ndarray, float, int]]:
+    """Replace mode: an occurrence of a short query that sits inside the occurrence of a longer replaced query it is part of
+    ("Bill" at the start of "Bill's Mun Rocket") is already covered by the longer one; drawing both would write twice."""
+    out = []
+    for it in items:
+        tc, q = it[0], it[1]
+        nested = False
+        for ot in items:
+            oc, oq = ot[0], ot[1]
+            if oc is not tc and len(oc.query) > len(tc.query) and tc.query in oc.query and oc.query in mapping and _inside(q, oq) >= NESTED_INSIDE:
+                nested = True
+                break
+        if not nested:
+            out.append(it)
+    return out
+
+
+def _inside(a: np.ndarray, b: np.ndarray) -> float:
+    """Share of quad ``a`` that lies inside convex quad ``b``."""
+    aa = quad_area(a)
+    if aa < 1e-6 or quad_area(b) < 1e-6:
+        return 0.0
+    inter, _ = cv2.intersectConvexConvex(_ccw(a).astype(np.float32), _ccw(b).astype(np.float32))
+    return float(inter) / aa
 
 
 def draw_debug(img: np.ndarray, items: Sequence[tuple[int, np.ndarray, int]]) -> None:
@@ -358,8 +430,9 @@ def build_traces(
     tol = 0.5 * float(np.median(np.diff(times))) if n > 1 else 0.02
     n_drop = 0
     for seq in seqs:
+        in_frames = seq.t_in_frames  # a property that scans every frame: once per sequence, not per frame
         for r in seq.frames:
-            t = r.t / info.avg_fps if seq.t_in_frames else r.t
+            t = r.t / info.avg_fps if in_frames else r.t
             i = int(np.searchsorted(times, t))
             cand = [j for j in (i - 1, i) if 0 <= j < n]
             if not cand:
@@ -449,10 +522,11 @@ def render_video(
                     mask_frame(img, [q for _tc, q, _s, _k in items], rc.mask)
                 else:
                     assert rr is not None
-                    for tc, q, _s, _k in items:  # q: margin quad (erased region); the text goes to the margin-free quad
+                    for tc, q, _s, _k in drop_nested(items, rc.mapping):
                         text = rc.mapping.get(tc.query)
-                        if text:
-                            rr.draw(img, q, text, tc.id, tc.quads[j - tc.start])
+                        if text:  # the safety margin is for masking: replacing erases the margin-free quad grown by erase_pad (a margin reaches into the neighbours, inpaint then bleeds their colour in)
+                            qt = tc.quads[j - tc.start]
+                            rr.draw(img, qt, text, tc.id, qt)
                 if rc.debug:
                     draw_debug(img, [(tc.id, q, k) for tc, q, _s, k in items])
                 n_items += len(items)
@@ -572,7 +646,7 @@ def _rgb(s: str) -> tuple[int, int, int]:
 def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
-    tcfg, pcfg = configs_from_args(a.set)
+    tcfg, pcfg = configs_from_args([*REPLACE_DEFAULTS, *a.set] if a.cmd == "replace" else a.set)
     if a.cmd == "export":
         return export_main(a, tcfg, pcfg)
     rc = RenderConfig(kind=a.cmd, debug=a.debug)
