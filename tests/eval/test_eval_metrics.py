@@ -218,6 +218,21 @@ def test_idf1_perfect_switch_and_untracked() -> None:
     assert op(rep)["tracking"]["idf1"] is None
 
 
+def test_idf1_duplicate_detections_with_one_track_id_count_once() -> None:
+    xs = [100.0] * 2
+    items, _ = _clip(2, xs, xs, [7, 7])
+    preds = {
+        (f"f{i}", "Q"): [
+            Detection(quad=rect(100, 100, 100, 20), score=0.9, track_id=7),
+            Detection(quad=rect(101, 100, 100, 20), score=0.8, track_id=7),
+        ]
+        for i in range(2)
+    }
+    t = op(run(items, preds))["tracking"]
+    assert (t["idtp"], t["idfp"], t["idfn"]) == (2, 2, 0)
+    assert t["idf1"] == pytest.approx(2 * 2 / (2 * 2 + 2 + 0)) and t["idf1"] <= 1.0
+
+
 def test_jitter_residual_after_removing_gt_motion() -> None:
     # GT drifts 5 px per frame, the prediction stands still: residual 5 px / 20 px height = 0.25
     items, preds = _clip(3, [100, 105, 110], [100, 100, 100], [1, 1, 1])

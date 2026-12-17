@@ -106,6 +106,33 @@ def test_train_eval_resume_and_predict(tmp_path: Path, tiny_cfg: ModelConfig) ->
     assert all(first[ln["image"]] >= ln["ms"] for ln in lines)
 
 
+@pytest.mark.integration
+def test_skipped_nonfinite_step_still_reaches_final_step(tmp_path: Path, tiny_cfg: ModelConfig, monkeypatch) -> None:
+    """A skipped non-finite step uses up a batch; training must still reach train.steps and write last.pt."""
+    from qts.model import loss as L
+
+    orig = L.QTSLoss.forward
+    calls = {"n": 0}
+
+    def fwd(self, *a, **k):
+        loss, logs = orig(self, *a, **k)
+        calls["n"] += 1
+        return (loss * float("nan") if calls["n"] == 1 else loss), logs
+
+    monkeypatch.setattr(L.QTSLoss, "forward", fwd)
+    cfg = Config()
+    cfg.model = tiny_cfg
+    cfg.train.device = "cpu"
+    cfg.train.out_dir = str(tmp_path / "run")
+    cfg.train.steps, cfg.train.batch_size, cfg.train.warmup_steps = 3, 2, 1
+    cfg.train.log_every, cfg.train.ckpt_every = 1, 100
+    cfg.data.num_workers = 0
+    cfg.data.enc.num_queries = 15
+    res = train(cfg, fixed=stub_synth.make_overfit_set(2, seed=5))
+    assert calls["n"] == 4  # one skipped + three real steps
+    assert res["step"] == 3 and (tmp_path / "run" / "last.pt").exists()
+
+
 @pytest.mark.unit
 def test_evalset_directory_as_training_source(tmp_path: Path) -> None:
     here = Path(__file__).resolve().parent

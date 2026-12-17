@@ -401,14 +401,19 @@ def train(
 
     views = resolve_views(cfg.data)
     cfg.data.views = views  # (a config file gives plain dicts)
+    def make(start_step: int) -> Any:
+        if views:
+            return make_view_loader(cfg.data, tc.steps, start_step, fixed=fixed)
+        return make_loader(cfg.data, tc.batch_size, tc.steps * tc.batch_size, start_step * tc.batch_size, fixed=fixed)
+
     if views:
-        loader = make_view_loader(cfg.data, tc.steps, step, fixed=fixed)
+        loader = make(step)
         log.info("training %d -> %d steps, %d queries per image, %d loader workers; mixed views (train.batch_size unused): %s", step,
                  tc.steps, cfg.data.enc.num_queries, loader.num_workers, "; ".join(
                      f"{v.name} {v.mode}{'' if v.mode == 'full' else tuple(v.aug_config(cfg.data.aug).crop)} batch {v.batch_size} p {v.prob / sum(w.prob for w in views):.2f}"
                      for v in views))  # fmt: skip
     else:
-        loader = make_loader(cfg.data, tc.batch_size, tc.steps * tc.batch_size, step * tc.batch_size, fixed=fixed)
+        loader = make(step)
         log.info("training %d -> %d steps, batch %d x %d queries, crop %s, %d loader workers", step, tc.steps, tc.batch_size,
                  cfg.data.enc.num_queries, "fixed" if fixed is not None else cfg.data.aug.crop, loader.num_workers)  # fmt: skip
     view_names = [v.name for v in views]
@@ -424,7 +429,22 @@ def train(
     worker_t = torch.zeros(3)
     t_last = time.perf_counter()
     history: list[dict[str, float]] = []
-    for batch in loader:
+    def stream() -> Any:
+        # the loader holds exactly the batches of steps [step, tc.steps); a skipped non-finite step consumes a
+        # batch without advancing ``step``, so continue from the current step (as --resume would) until done
+        nonlocal loader
+        while True:
+            n = 0
+            for b in loader:
+                n += 1
+                yield b
+            if step >= tc.steps or n == 0 or _STOP["requested"]:
+                return
+            log.warning("data stream ended at step %d < %d (skipped steps): restarting the loader at step %d",
+                        step, tc.steps, step)  # fmt: skip
+            loader = make(step)
+
+    for batch in stream():
         if step >= tc.steps:
             break
         if _STOP["requested"]:
