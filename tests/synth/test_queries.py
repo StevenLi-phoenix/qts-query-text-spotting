@@ -159,6 +159,40 @@ def test_sample_queries_semantics() -> None:
 
 
 @pytest.mark.unit
+def test_failed_multi_edit_keeps_one_edit_variant_positive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When _multi_edit cannot push a variant far enough, the one-edit variant must not become a negative."""
+    import qts.synth.queries as Q
+
+    import qts.synth.text as T
+
+    monkeypatch.setattr(Q, "_multi_edit", lambda *a, **k: None)
+
+    # the corpus-backed character pool may be empty without data files; any small pool will do here
+    ts = T.get_text_source()
+    zh = list("大太犬天夫未末己已日目白千干土士人入八今令")
+    monkeypatch.setattr(ts, "hanzi", zh)
+    monkeypatch.setattr(ts, "hanzi_p", np.full(len(zh), 1 / len(zh)))
+    lab = FrameLabel([_line("Alpha_Wolf_Leader", track=1), _line("Bravo_Squadron_Nine", y=40, track=2)])
+    on_screen = [i.text for i in lab.instances]
+    n_checked = 0
+    for seed in range(20):
+        qs = Q.sample_queries(lab, np.random.default_rng(seed), 8, fuzzy_min_len=6, multi_edit_frac=1.0)
+        for q in qs:
+            if q.neg_kind is None or len(q.text) < 7:  # sources shorter than fuzzy_min_len stay negatives
+                continue
+            for t in on_screen:
+                L = len(q.text)
+                one_edit = any(
+                    Q.edit_distance(q.text, t[a : a + n]) == 1
+                    for n in (L - 1, L, L + 1)
+                    for a in range(max(len(t) - n + 1, 0))
+                )
+                assert not one_edit, (q.text, q.neg_kind, t)
+            n_checked += 1
+    assert n_checked > 0
+
+
+@pytest.mark.unit
 def test_sample_queries_empty_frame() -> None:
     qs = sample_queries(FrameLabel([]), np.random.default_rng(1), 5)
     assert len(qs) == 5 and all(not q.present and q.neg_kind for q in qs)
