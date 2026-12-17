@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import itertools
 import difflib
 import json
 import logging
@@ -157,13 +158,16 @@ class ModelEMA:
     def update(self, model: nn.Module) -> None:
         self.updates += 1
         d = self.decay * (1.0 - math.exp(-self.updates / self.warmup))
-        if not hasattr(self, "_pairs"):
+        # the cached aliases go stale when a tensor gets new storage (e.g. Predictor converting the EMA model
+        # to channels_last for an in-training eval): rebuild them whenever a parameter's storage moved
+        ptrs = tuple(p.data_ptr() for p in itertools.chain(self.ema.parameters(), model.parameters()))
+        if getattr(self, "_ptrs", None) != ptrs:
+            self._ptrs = ptrs
             src = model.state_dict()
             dst = self.ema.state_dict()
             self._float = ([v for v in dst.values() if v.dtype.is_floating_point],
                            [src[n] for n, v in dst.items() if v.dtype.is_floating_point])
             self._other = [(v, src[n]) for n, v in dst.items() if not v.dtype.is_floating_point]
-            self._pairs = True
         torch._foreach_lerp_(self._float[0], self._float[1], 1.0 - d)  # one fused call for all tensors
         for v, s in self._other:
             v.copy_(s)
