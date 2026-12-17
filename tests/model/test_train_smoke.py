@@ -39,6 +39,22 @@ def test_loader_batches_stub_stream() -> None:
 
 
 @pytest.mark.unit
+def test_ema_keeps_tracking_after_memory_format_change() -> None:
+    """Predictor converts the EMA model to channels_last (on CUDA) for in-training evals; the EMA must keep updating."""
+    from qts.train import ModelEMA
+
+    model = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3), torch.nn.BatchNorm2d(4))
+    ema = ModelEMA(model, decay=0.5, warmup=1)
+    ema.update(model)
+    ema.ema.to(memory_format=torch.channels_last)  # new storage for the 4-D conv weight
+    before = ema.ema[0].weight.detach().clone()
+    with torch.no_grad():
+        model[0].weight.add_(1.0)
+    ema.update(model)
+    assert not torch.equal(ema.ema[0].weight, before)
+
+
+@pytest.mark.unit
 def test_config_overrides_and_schedule() -> None:
     cfg = load_config(None, ["train.steps=100", "train.warmup_steps=10", "data.aug.crop=[320, 320]", "model.c4=48"])
     assert cfg.train.steps == 100 and cfg.data.aug.crop == (320, 320) and cfg.model.c4 == 48
