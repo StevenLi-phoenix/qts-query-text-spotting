@@ -554,11 +554,13 @@ def sample_queries(
             n_ink = sum(1 for c in src if not c.isspace())
             if fuzzy_min_len > 0 and kind in FUZZY_KINDS and n_ink >= fuzzy_min_len:
                 tq = _target(idx, src, None, MIN_PX, MIN_OPACITY)
-                if (tq.spans or tq.ignore_spans) and multi_edit_frac > 0 and rng.random() < multi_edit_frac:
+                src_on = bool(tq.spans or tq.ignore_spans)
+                far = None
+                if src_on and multi_edit_frac > 0 and rng.random() < multi_edit_frac:
                     far = _multi_edit(src, s, rng, max(3, int(np.ceil(0.2 * n_ink))), on_screen, max_len)
-                    if far is not None:
-                        s, kind = far, "multi_edit"
-                elif tq.spans or tq.ignore_spans:  # the source really is on screen: its variant matches there
+                if far is not None:
+                    s, kind = far, "multi_edit"
+                elif src_on:  # the source really is on screen: its one-edit variant matches there
                     fuzzy = QueryTarget(
                         text=s,
                         spans=[replace(sp, char_quads=[]) for sp in tq.spans],
