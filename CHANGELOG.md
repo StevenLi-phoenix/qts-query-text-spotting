@@ -12,6 +12,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/).
 - READMEs, design spec, promo films and upload texts no longer name the training GPU or the training time; the final-run scene shows steps, parameters, pretrained weights (0) and synthetic share (100 %).
 - READMEs and résumé lines document `qts.spot` as a generic entry point; `deploy/mac/install.sh` installs to `~/qts` by default.
 
+### Fixed
+- IDF1 counted duplicate detections sharing a track id more than once per frame (IDF1 could exceed 1) (#2).
+- Synthetic queries: a one-edit variant of on-screen text became a hard negative when the multi-edit fallback failed (#3).
+- Training ended short without the final checkpoint / eval after a skipped non-finite step (#4).
+- EMA conv weights stopped updating after the first in-training eval when `train.channels_last` was false on CUDA (#5).
+
 ## [0.1.0] - 2026-12-09
 
 ### Added
