@@ -74,13 +74,16 @@ def idf1(cases: Sequence[Case], tau: float, iou_thr: float) -> dict[str, float |
             n_pred_dets += len(kept)
             pid = {p: (("t", int(c.pred_track[p])) if c.pred_track[p] >= 0 else ("s", ci, p)) for p in kept}
             pred_ids.update(pid.values())
+            # a (gt track, pred id) pair co-occurs at most once per frame: duplicate detections
+            # sharing a track id must not count twice, or IDTP exceeds the GT count (IDF1 > 1)
+            frame_pairs: set[tuple[int, tuple]] = set()
             for g in gts:
                 gt_ids.add(int(c.gt_track[g]))
                 best_p, best_iou = -1, iou_thr - EPS
                 for p in kept:
                     v = c.iou_g[p, g]
                     if v >= iou_thr - EPS:
-                        pair[(int(c.gt_track[g]), pid[p])] += 1
+                        frame_pairs.add((int(c.gt_track[g]), pid[p]))
                         if v > best_iou:
                             best_p, best_iou = p, v
                 if best_p >= 0 and pid[best_p][0] == "t":
@@ -88,6 +91,8 @@ def idf1(cases: Sequence[Case], tau: float, iou_thr: float) -> dict[str, float |
                     if prev is not None and prev != pid[best_p]:
                         idsw += 1
                     last_pid[int(c.gt_track[g])] = pid[best_p]
+            for key in frame_pairs:
+                pair[key] += 1
         n_gt_tracks += len(gt_ids)
         n_pred_tracks += len({p for p in pred_ids})
         if pair:
